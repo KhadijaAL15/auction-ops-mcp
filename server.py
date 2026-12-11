@@ -34,9 +34,27 @@ def load() -> pd.DataFrame:
     return pd.read_csv(DATA_PATH)
 
 
+def check_filters(df: pd.DataFrame, make: str | None = None, country: str | None = None, fuel: str | None = None,
+                  min_rounds: int | None = None, max_rounds: int | None = None) -> str | None:
+    """Return a clear error message for impossible filters, or None if they are fine.
+
+    Separates "this value does not exist" (likely a typo, so list the valid values) from
+    "valid filters, but no vehicle matches" (a real empty result)."""
+    if min_rounds is not None and max_rounds is not None and min_rounds > max_rounds:
+        return f"min_rounds ({min_rounds}) is greater than max_rounds ({max_rounds})."
+    for value, col, label in [(make, "make", "make"), (country, "seller_country", "country"), (fuel, "fuel", "fuel")]:
+        if value and value.strip():
+            known = sorted(df[col].unique())
+            if value.strip().lower() not in {k.lower() for k in known}:
+                return f"Unknown {label} '{value}'. Known values: {', '.join(known)}."
+    return None
+
+
 def filter_df(df: pd.DataFrame, make: str | None = None, country: str | None = None, fuel: str | None = None,
               min_rounds: int | None = None, max_rounds: int | None = None) -> pd.DataFrame:
-    """Shared filters. min_rounds / max_rounds are inclusive ("more than 3 rounds" = min_rounds=4)."""
+    """Shared filters. min_rounds / max_rounds are inclusive ("more than 3 rounds" = min_rounds=4).
+    Text filters ignore case and surrounding spaces."""
+    make, country, fuel = (v.strip() if v else None for v in (make, country, fuel))
     if min_rounds is not None:
         df = df[df["auction_rounds"] >= min_rounds]
     if max_rounds is not None:
@@ -85,7 +103,13 @@ def get_auction_kpis(make: str | None = None, country: str | None = None,
     unsold) plus sales rate, average bid-to-reserve ratio, average auction rounds and
     average days in inventory.
     """
-    df = filter_df(load(), make, country, fuel, min_rounds, max_rounds)
+    allowed = {"make", "seller_country", "fuel", "condition_grade", "auction_rounds"}
+    if group_by and group_by not in allowed:
+        return {"error": f"group_by must be one of {sorted(allowed)}"}
+    df = load()
+    if err := check_filters(df, make, country, fuel, min_rounds, max_rounds):
+        return {"error": err}
+    df = filter_df(df, make, country, fuel, min_rounds, max_rounds)
     if df.empty:
         return {"message": "No vehicles match these filters."}
 
@@ -101,10 +125,7 @@ def get_auction_kpis(make: str | None = None, country: str | None = None,
             "median_inspection_hours": round(float(d["inspection_hours"].median()), 1),
         }
 
-    allowed = {"make", "seller_country", "fuel", "condition_grade", "auction_rounds"}
     if group_by:
-        if group_by not in allowed:
-            return {"error": f"group_by must be one of {sorted(allowed)}"}
         result = {str(k): kpis(g) for k, g in df.groupby(group_by)}
         return dict(sorted(result.items(), key=lambda kv: kv[1]["sales_rate"]))
     return kpis(df)
@@ -126,7 +147,12 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
     cut off), `shown` and `vehicles` (at most `limit`). Use total_matching for counts;
     never add up several calls by country or make.
     """
-    df = filter_df(load(), make, country, fuel, min_rounds, max_rounds)
+    if limit < 1:
+        return {"error": "limit must be at least 1."}
+    df = load()
+    if err := check_filters(df, make, country, fuel, min_rounds, max_rounds):
+        return {"error": err}
+    df = filter_df(df, make, country, fuel, min_rounds, max_rounds)
     if not include_sold:
         df = df[~df["sold"]]
     df = df.copy()
@@ -139,7 +165,7 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
     if unsold.any():
         df.loc[unsold, "reason"] = df[unsold].apply(classify, axis=1)
         df.loc[unsold, "next_action"] = df.loc[unsold, "reason"].map(ACTIONS)
-    df = df.sort_values("days_in_inventory", ascending=False).head(max(limit, 0))
+    df = df.sort_values("days_in_inventory", ascending=False).head(limit)
     cols = ["vehicle_id", "make", "seller_country", "status", "condition_grade", "auction_rounds",
             "days_in_inventory", "reserve_price_eur", "highest_bid_eur", "gap_eur", "reason", "next_action"]
     if not include_sold:
@@ -149,7 +175,9 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
         "shown": int(len(df)),
         "vehicles": df[cols].astype(object).where(df[cols].notna(), None).to_dict(orient="records"),
     }
-    if total > len(df):
+    if total == 0:
+        out["message"] = "No vehicles match these filters."
+    elif total > len(df):
         out["note"] = f"List cut off at {len(df)} of {total} vehicles. total_matching is the exact count."
     return out
 
@@ -158,7 +186,10 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
 def analyze_unsold_reasons(make: str | None = None, country: str | None = None) -> dict:
     """Groups all unsold vehicles by likely reason, with count, share, total price gap
     in EUR and a suggested action per reason. Use this to find the biggest lever."""
-    df = filter_df(load(), make, country, None)
+    df = load()
+    if err := check_filters(df, make, country):
+        return {"error": err}
+    df = filter_df(df, make, country)
     unsold = df[~df["sold"]].copy()
     if unsold.empty:
         return {"message": "No unsold vehicles for these filters."}
@@ -211,7 +242,10 @@ def estimate_remedy_potential(make: str | None = None, country: str | None = Non
     bid x success rate), remedy cost and net potential in EUR. These are estimates based on
     assumptions in config.toml, not forecasts; always state the assumptions when answering.
     """
-    df = filter_df(load(), make, country, None)
+    df = load()
+    if err := check_filters(df, make, country):
+        return {"error": err}
+    df = filter_df(df, make, country)
     unsold = df[~df["sold"]]
     if unsold.empty:
         return {"message": "No unsold vehicles for these filters."}
@@ -226,6 +260,7 @@ def estimate_remedy_potential(make: str | None = None, country: str | None = Non
 @mcp.tool()
 def get_vehicle(vehicle_id: str) -> dict:
     """All data for one vehicle, plus reason and next action if it is unsold."""
+    vehicle_id = vehicle_id.strip().upper()  # " v100007" finds V100007
     df = load()
     row = df[df["vehicle_id"] == vehicle_id]
     if row.empty:

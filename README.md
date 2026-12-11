@@ -126,7 +126,7 @@ Then: *"do you find a pattern which cars specifically stay the longest in the in
 | `data/auctions.csv` | Synthetic demo data |
 | `DATA_DICTIONARY.md` | Columns and rules |
 | `docs/` | Screenshots for this README |
-| `test_server.py` | Unit tests for the rules, the estimates and the sold flag in the data, then starts the server over stdio and calls every tool |
+| `test_server.py` | Unit tests for the rules, the estimates and the sold flag in the data, plus edge cases (typos in filters, unknown vehicle IDs, empty results, invalid inputs), then starts the server over stdio and calls every tool |
 | `.github/workflows/tests.yml` | Runs the tests on GitHub on every push and pull request |
 
 Built with Claude as a coding partner.
