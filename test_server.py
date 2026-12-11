@@ -98,6 +98,99 @@ def test_rounds_filter_and_counts():
     json.dumps(r)  # must be plain JSON for the MCP client
 
 
+def test_unknown_filter_values():
+    """A typo in make / country / fuel gives a clear error with the valid values, in every tool."""
+    for tool in (server.get_auction_kpis, server.find_unsold_vehicles,
+                 server.analyze_unsold_reasons, server.estimate_remedy_potential):
+        r = tool(make="Ferrari")
+        assert "Unknown make 'Ferrari'" in r["error"] and "BMW" in r["error"], (tool.__name__, r)
+        r = tool(country="XX")
+        assert "Unknown country 'XX'" in r["error"] and "DE" in r["error"], (tool.__name__, r)
+    assert "Unknown fuel" in server.get_auction_kpis(fuel="Steam")["error"]
+    assert "Unknown fuel" in server.find_unsold_vehicles(fuel="Steam")["error"]
+
+
+def test_filters_ignore_case_and_spaces():
+    df = pd.read_csv("data/auctions.csv")
+    de = int((df["seller_country"] == "DE").sum())
+    for country in ("DE", "de", " de ", "De"):
+        assert server.get_auction_kpis(country=country)["vehicles"] == de, country
+    bmw = server.get_auction_kpis(make="BMW")["vehicles"]
+    assert server.get_auction_kpis(make="  bmw")["vehicles"] == bmw
+    assert server.get_auction_kpis(fuel="electric")["vehicles"] == int((df["fuel"] == "Electric").sum())
+    # empty strings mean "no filter", like leaving the filter out
+    assert server.get_auction_kpis(make="", country="")["vehicles"] == len(df)
+
+
+def test_rounds_edge_cases():
+    df = pd.read_csv("data/auctions.csv")
+    assert "greater than max_rounds" in server.get_auction_kpis(min_rounds=4, max_rounds=2)["error"]
+    assert "greater than max_rounds" in server.find_unsold_vehicles(min_rounds=4, max_rounds=2)["error"]
+    # min == max is allowed and means "exactly"
+    assert server.get_auction_kpis(min_rounds=2, max_rounds=2)["vehicles"] == int((df["auction_rounds"] == 2).sum())
+    # valid but nothing matches (no vehicle has 5+ rounds): a message, not an error
+    assert "error" not in server.get_auction_kpis(min_rounds=5)
+    assert "No vehicles" in server.get_auction_kpis(min_rounds=5)["message"]
+    r = server.find_unsold_vehicles(min_rounds=5)
+    assert r["total_matching"] == 0 and r["vehicles"] == [] and "message" in r and "note" not in r
+
+
+def test_group_by_and_limit_checks():
+    assert "group_by must be one of" in server.get_auction_kpis(group_by="colour")["error"]
+    # a bad group_by is reported even when the filters match nothing
+    assert "group_by must be one of" in server.get_auction_kpis(min_rounds=5, group_by="colour")["error"]
+    for limit in (0, -3):
+        assert "limit" in server.find_unsold_vehicles(limit=limit)["error"]
+    r = server.find_unsold_vehicles(limit=1)
+    assert r["shown"] == 1 and r["total_matching"] > 1 and "note" in r
+
+
+def test_get_vehicle():
+    df = pd.read_csv("data/auctions.csv")
+    assert "not found" in server.get_vehicle("V999999")["error"]
+    assert "not found" in server.get_vehicle("")["error"]
+    sold_id = df.loc[df["sold"], "vehicle_id"].iloc[0]
+    unsold_id = df.loc[~df["sold"], "vehicle_id"].iloc[0]
+    v = server.get_vehicle(sold_id)
+    assert v["vehicle_id"] == sold_id and v["sold"] is True and "reason" not in v
+    v = server.get_vehicle(unsold_id)
+    assert v["sold"] is False and v["reason"] in server.ACTIONS and v["next_action"] == server.ACTIONS[v["reason"]]
+    # lower case and stray spaces still find the vehicle
+    assert server.get_vehicle(f" {unsold_id.lower()} ")["vehicle_id"] == unsold_id
+    json.dumps(v)  # must be plain JSON for the MCP client
+
+
+def test_no_unsold_vehicles():
+    """When every vehicle in the selection is sold, tools say so instead of crashing."""
+    df = pd.read_csv("data/auctions.csv")
+    all_sold = df[df["sold"]].reset_index(drop=True)
+    original = server.load
+    server.load = lambda: all_sold.copy()
+    try:
+        assert "No unsold" in server.analyze_unsold_reasons()["message"]
+        assert "No unsold" in server.estimate_remedy_potential()["message"]
+        r = server.find_unsold_vehicles(min_rounds=1)
+        assert r["total_matching"] == 0 and r["vehicles"] == []
+        k = server.get_auction_kpis()
+        assert k["unsold"] == 0 and k["sales_rate"] == 1.0
+    finally:
+        server.load = original
+
+
+def test_totals_add_up():
+    """Reason breakdowns cover every unsold vehicle exactly once."""
+    df = pd.read_csv("data/auctions.csv")
+    unsold = int((~df["sold"]).sum())
+    reasons = server.analyze_unsold_reasons()
+    assert sum(v["vehicles"] for v in reasons.values()) == unsold
+    assert abs(sum(v["share_of_unsold"] for v in reasons.values()) - 1) < 0.01
+    remedy = server.estimate_remedy_potential()
+    assert sum(v["vehicles"] for v in remedy["by_reason"].values()) == unsold
+    assert server.find_unsold_vehicles(min_rounds=1)["total_matching"] == unsold
+    k = server.get_auction_kpis()
+    assert k["vehicles"] == len(df) and k["unsold"] == unsold
+
+
 async def test_end_to_end():
     params = StdioServerParameters(command=sys.executable, args=["server.py"])
     async with stdio_client(params) as (r, w):
@@ -122,17 +215,30 @@ async def test_end_to_end():
                 assert '"error"' not in text, f"{name} {args}: {text[:200]}"
             data = json.loads((await s.call_tool("estimate_remedy_potential", {})).content[0].text)
             assert data["total_net_potential_eur"] > 0 and len(data["by_reason"]) == 4
+            # Wrong input types and missing required inputs are rejected cleanly, not crashing the server
+            for name, args in [("get_auction_kpis", {"min_rounds": "lots"}),
+                               ("find_unsold_vehicles", {"limit": "ten"}),
+                               ("get_vehicle", {})]:
+                res = await s.call_tool(name, args)
+                assert res.is_error, f"{name} {args} should be rejected"
+            # Unknown values come back as a readable error the assistant can pass on
+            text = (await s.call_tool("find_unsold_vehicles", {"make": "Ferrari"})).content[0].text
+            assert "Unknown make" in text
+            text = (await s.call_tool("get_vehicle", {"vehicle_id": "V999999"})).content[0].text
+            assert "not found" in text
+            # server still answers after the bad calls
+            assert not (await s.call_tool("get_auction_kpis", {})).is_error
             res = await s.read_resource("auction://data-dictionary")
             assert "Data dictionary" in res.contents[0].text
             print("\nRESOURCE ok:", res.contents[0].text[:60])
 
 
 if __name__ == "__main__":
-    test_config_loaded()
-    test_classify_rules()
-    test_remedy_potential()
-    test_sold_matches_prices()
-    test_rounds_filter_and_counts()
-    print("Unit tests passed.")
+    # Run every test_ function in this file, so a new test can never be forgotten here.
+    unit_tests = [f for n, f in list(globals().items()) if n.startswith("test_") and not asyncio.iscoroutinefunction(f)]
+    for t in unit_tests:
+        t()
+        print("ok", t.__name__)
+    print(f"{len(unit_tests)} unit tests passed.")
     asyncio.run(test_end_to_end())
     print("\nAll tests passed.")
