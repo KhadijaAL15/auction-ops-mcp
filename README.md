@@ -82,6 +82,12 @@ Then ask Claude one of the questions above.
 
 ## Example result (demo data)
 
+Asking Claude Desktop *"how many unsold vehicles?"*:
+
+![Claude answering "how many unsold vehicles?" with the auction-ops server](docs/demo-unsold-vehicles.png)
+
+*Screenshot taken before a small data fix: six cars whose best bid exactly matched the reserve were wrongly marked unsold. With the current data there are **815** unsold vehicles (sales rate 59.2 %), and 360 of them (44 %) are in "Reserve slightly too high". The other numbers are unchanged.*
+
 `analyze_unsold_reasons` on the demo data shows that the most common reason is a **reserve price only slightly above the best bid** (within 8 %). That is a quick lever: a counter-offer or a small reserve adjustment. Vehicles with a **large pricing gap** are fewer but account for the largest total gap in EUR.
 
 `estimate_remedy_potential` puts a euro figure on each lever. With the default assumptions, closing the small reserve gaps has the largest net potential, followed by completing missing photos.
@@ -99,10 +105,11 @@ Then ask Claude one of the questions above.
 |---|---|
 | `server.py` | The MCP server and its tools |
 | `config.toml` | Rule thresholds and remedy assumptions |
-| `generate_data.py` | Creates the synthetic dataset |
+| `generate_data.py` | Creates the synthetic dataset (a car counts as sold when its best bid meets or beats the reserve) |
 | `data/auctions.csv` | Synthetic demo data |
 | `DATA_DICTIONARY.md` | Columns and rules |
-| `test_server.py` | Unit tests for the rules and estimates, then starts the server over stdio and calls every tool |
+| `docs/` | Screenshot for this README |
+| `test_server.py` | Unit tests for the rules, the estimates and the sold flag in the data, then starts the server over stdio and calls every tool |
 | `.github/workflows/tests.yml` | Runs the tests on GitHub on every push and pull request |
 
 Built with Claude as a coding partner.
