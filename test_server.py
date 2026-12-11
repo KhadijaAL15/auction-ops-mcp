@@ -1,23 +1,99 @@
-"""Quick check: start the server over stdio like Claude Desktop does and call every tool."""
+"""Tests for the Auction Ops MCP server. Run: uv run test_server.py
+
+1. Unit tests for the unsold-reason rules and the euro-potential estimate (small hand-made data).
+2. End-to-end: start the server over stdio like Claude Desktop does and call every tool.
+
+Exits with an error (non-zero) if any check fails, so GitHub Actions marks the run as failed.
+"""
 import asyncio, json, sys
+
+import pandas as pd
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-async def main():
+import server
+
+RULES = {"reserve_close_ratio": 0.92, "weak_condition_grade": 4}
+REMEDIES = {
+    "Incomplete listing": {"success_rate": 0.5, "cost_per_vehicle_eur": 40},
+    "Reserve slightly too high": {"success_rate": 0.6, "cost_per_vehicle_eur": 0},
+    "Weak condition report": {"success_rate": 0.3, "cost_per_vehicle_eur": 350},
+    "Low demand / pricing gap": {"success_rate": 0.1, "cost_per_vehicle_eur": 0},
+}
+
+
+def vehicle(photos=True, reserve=10_000, bid=8_000, grade=2):
+    return {"photos_complete": photos, "reserve_price_eur": reserve,
+            "highest_bid_eur": bid, "condition_grade": grade, "sold": False}
+
+
+def test_config_loaded():
+    assert 0 < server.RULES["reserve_close_ratio"] < 1
+    assert set(server.REMEDIES) == set(server.ACTIONS), "every reason needs remedy assumptions"
+    for a in server.REMEDIES.values():
+        assert 0 <= a["success_rate"] <= 1 and a["cost_per_vehicle_eur"] >= 0
+
+
+def test_classify_rules():
+    c = lambda **kw: server.classify(pd.Series(vehicle(**kw)), rules=RULES)
+    assert c(photos=False, bid=9_500) == "Incomplete listing"          # photos checked first
+    assert c(bid=9_200) == "Reserve slightly too high"                 # exactly 92 %
+    assert c(bid=9_199, grade=4) == "Weak condition report"            # just below 92 %
+    assert c(bid=8_000, grade=3) == "Low demand / pricing gap"
+    # thresholds come from config, not code
+    assert server.classify(pd.Series(vehicle(bid=8_500)), rules={**RULES, "reserve_close_ratio": 0.85}) == "Reserve slightly too high"
+
+
+def test_remedy_potential():
+    df = pd.DataFrame([
+        vehicle(photos=False, bid=6_000), vehicle(photos=False, bid=4_000),  # incomplete: 10k bids
+        vehicle(bid=9_500),                                                  # reserve close: 9.5k
+        vehicle(bid=5_000, grade=5),                                         # weak condition: 5k
+        vehicle(bid=3_000),                                                  # low demand: 3k
+    ])
+    out = server.remedy_potential(df, rules=RULES, remedies=REMEDIES)
+    inc = out["Incomplete listing"]
+    assert inc["vehicles"] == 2 and inc["expected_extra_sales"] == 1.0
+    assert inc["sales_value_unlocked_eur"] == 5_000 and inc["remedy_cost_eur"] == 80
+    assert inc["net_potential_eur"] == 4_920
+    assert out["Reserve slightly too high"]["net_potential_eur"] == 5_700
+    assert out["Weak condition report"]["net_potential_eur"] == 1_150      # 1,500 - 350
+    assert out["Low demand / pricing gap"]["net_potential_eur"] == 300
+    assert list(out) == ["Reserve slightly too high", "Incomplete listing",
+                         "Weak condition report", "Low demand / pricing gap"], "sorted by net potential"
+
+
+async def test_end_to_end():
     params = StdioServerParameters(command=sys.executable, args=["server.py"])
     async with stdio_client(params) as (r, w):
         async with ClientSession(r, w) as s:
             await s.initialize()
-            tools = await s.list_tools()
-            print("TOOLS:", [t.name for t in tools.tools])
+            tools = {t.name for t in (await s.list_tools()).tools}
+            print("TOOLS:", sorted(tools))
+            assert tools == {"get_auction_kpis", "find_unsold_vehicles", "analyze_unsold_reasons",
+                             "get_vehicle", "estimate_remedy_potential"}
             for name, args in [("get_auction_kpis", {}),
                                ("get_auction_kpis", {"group_by": "make"}),
                                ("analyze_unsold_reasons", {}),
                                ("find_unsold_vehicles", {"min_rounds": 3, "limit": 3}),
-                               ("get_vehicle", {"vehicle_id": "V100007"})]:
+                               ("get_vehicle", {"vehicle_id": "V100007"}),
+                               ("estimate_remedy_potential", {})]:
                 res = await s.call_tool(name, args)
-                print(f"\n== {name} {args}\n", res.content[0].text[:700])
+                assert not res.is_error, f"{name} returned an error: {res.content}"
+                text = res.content[0].text
+                print(f"\n== {name} {args}\n", text[:700])
+                assert '"error"' not in text, f"{name} {args}: {text[:200]}"
+            data = json.loads((await s.call_tool("estimate_remedy_potential", {})).content[0].text)
+            assert data["total_net_potential_eur"] > 0 and len(data["by_reason"]) == 4
             res = await s.read_resource("auction://data-dictionary")
+            assert "Data dictionary" in res.contents[0].text
             print("\nRESOURCE ok:", res.contents[0].text[:60])
 
-asyncio.run(main())
+
+if __name__ == "__main__":
+    test_config_loaded()
+    test_classify_rules()
+    test_remedy_potential()
+    print("Unit tests passed.")
+    asyncio.run(test_end_to_end())
+    print("\nAll tests passed.")
