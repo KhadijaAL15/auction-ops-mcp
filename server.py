@@ -34,7 +34,13 @@ def load() -> pd.DataFrame:
     return pd.read_csv(DATA_PATH)
 
 
-def filter_df(df: pd.DataFrame, make: str | None, country: str | None, fuel: str | None) -> pd.DataFrame:
+def filter_df(df: pd.DataFrame, make: str | None = None, country: str | None = None, fuel: str | None = None,
+              min_rounds: int | None = None, max_rounds: int | None = None) -> pd.DataFrame:
+    """Shared filters. min_rounds / max_rounds are inclusive ("more than 3 rounds" = min_rounds=4)."""
+    if min_rounds is not None:
+        df = df[df["auction_rounds"] >= min_rounds]
+    if max_rounds is not None:
+        df = df[df["auction_rounds"] <= max_rounds]
     if make:
         df = df[df["make"].str.lower() == make.lower()]
     if country:
@@ -68,20 +74,26 @@ ACTIONS = {
 
 @mcp.tool()
 def get_auction_kpis(make: str | None = None, country: str | None = None,
-                     fuel: str | None = None, group_by: str | None = None) -> dict:
-    """Core auction KPIs, optionally filtered by make, seller country or fuel,
-    and optionally broken down by one column (make, seller_country, fuel, condition_grade).
+                     fuel: str | None = None, min_rounds: int | None = None,
+                     max_rounds: int | None = None, group_by: str | None = None) -> dict:
+    """Core auction KPIs for ALL vehicles (sold and unsold), optionally filtered by make,
+    seller country, fuel and number of auction rounds, and optionally broken down by one
+    column (make, seller_country, fuel, condition_grade, auction_rounds).
 
-    Returns sales rate, number of vehicles, average bid-to-reserve ratio,
-    average auction rounds and average days in inventory.
+    Rounds filters are inclusive: "more than 3 rounds" = min_rounds=4, "at most 2" = max_rounds=2.
+    Use this for "how many vehicles ..." questions: it returns exact counts (vehicles, sold,
+    unsold) plus sales rate, average bid-to-reserve ratio, average auction rounds and
+    average days in inventory.
     """
-    df = filter_df(load(), make, country, fuel)
+    df = filter_df(load(), make, country, fuel, min_rounds, max_rounds)
     if df.empty:
         return {"message": "No vehicles match these filters."}
 
     def kpis(d: pd.DataFrame) -> dict:
         return {
             "vehicles": int(len(d)),
+            "sold": int(d["sold"].sum()),
+            "unsold": int((~d["sold"]).sum()),
             "sales_rate": round(float(d["sold"].mean()), 3),
             "avg_bid_to_reserve": round(float((d["highest_bid_eur"] / d["reserve_price_eur"]).mean()), 3),
             "avg_auction_rounds": round(float(d["auction_rounds"].mean()), 2),
@@ -89,7 +101,7 @@ def get_auction_kpis(make: str | None = None, country: str | None = None,
             "median_inspection_hours": round(float(d["inspection_hours"].median()), 1),
         }
 
-    allowed = {"make", "seller_country", "fuel", "condition_grade"}
+    allowed = {"make", "seller_country", "fuel", "condition_grade", "auction_rounds"}
     if group_by:
         if group_by not in allowed:
             return {"error": f"group_by must be one of {sorted(allowed)}"}
@@ -99,20 +111,47 @@ def get_auction_kpis(make: str | None = None, country: str | None = None,
 
 
 @mcp.tool()
-def find_unsold_vehicles(min_rounds: int = 2, make: str | None = None,
-                         country: str | None = None, limit: int = 15) -> list[dict]:
-    """Unsold vehicles that already went through at least `min_rounds` auction rounds,
-    sorted by days in inventory (longest first). Each comes with the gap between
-    highest bid and reserve, a likely reason and a suggested next action."""
-    df = filter_df(load(), make, country, None)
-    df = df[(~df["sold"]) & (df["auction_rounds"] >= min_rounds)].copy()
+def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, make: str | None = None,
+                         country: str | None = None, fuel: str | None = None,
+                         include_sold: bool = False, limit: int = 15) -> dict:
+    """Vehicles that went through at least `min_rounds` (and at most `max_rounds`) auction
+    rounds, sorted by days in inventory (longest first). Rounds filters are inclusive:
+    "more than 3 rounds" = min_rounds=4.
+
+    By default only unsold vehicles; set include_sold=True to list sold ones too.
+    Each unsold vehicle comes with the gap between highest bid and reserve, a likely
+    reason and a suggested next action.
+
+    Returns `total_matching` (the exact number of matching vehicles, even when the list is
+    cut off), `shown` and `vehicles` (at most `limit`). Use total_matching for counts;
+    never add up several calls by country or make.
+    """
+    df = filter_df(load(), make, country, fuel, min_rounds, max_rounds)
+    if not include_sold:
+        df = df[~df["sold"]]
+    df = df.copy()
+    total = int(len(df))
+    df["status"] = df["sold"].map({True: "sold", False: "unsold"})
     df["gap_eur"] = df["reserve_price_eur"] - df["highest_bid_eur"]
-    df["reason"] = df.apply(classify, axis=1)
-    df["next_action"] = df["reason"].map(ACTIONS)
-    df = df.sort_values("days_in_inventory", ascending=False).head(limit)
-    cols = ["vehicle_id", "make", "seller_country", "condition_grade", "auction_rounds",
+    df["reason"] = None
+    df["next_action"] = None
+    unsold = ~df["sold"]
+    if unsold.any():
+        df.loc[unsold, "reason"] = df[unsold].apply(classify, axis=1)
+        df.loc[unsold, "next_action"] = df.loc[unsold, "reason"].map(ACTIONS)
+    df = df.sort_values("days_in_inventory", ascending=False).head(max(limit, 0))
+    cols = ["vehicle_id", "make", "seller_country", "status", "condition_grade", "auction_rounds",
             "days_in_inventory", "reserve_price_eur", "highest_bid_eur", "gap_eur", "reason", "next_action"]
-    return df[cols].to_dict(orient="records")
+    if not include_sold:
+        cols.remove("status")
+    out = {
+        "total_matching": total,
+        "shown": int(len(df)),
+        "vehicles": df[cols].astype(object).where(df[cols].notna(), None).to_dict(orient="records"),
+    }
+    if total > len(df):
+        out["note"] = f"List cut off at {len(df)} of {total} vehicles. total_matching is the exact count."
+    return out
 
 
 @mcp.tool()

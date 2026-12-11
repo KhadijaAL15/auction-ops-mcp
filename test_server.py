@@ -71,6 +71,33 @@ def test_sold_matches_prices():
     assert not wrong, f"'sold' does not match bid >= reserve for: {wrong}"
 
 
+def test_rounds_filter_and_counts():
+    """Rounds filters are inclusive, counts are exact even when the list is cut off."""
+    df = pd.read_csv("data/auctions.csv")
+    over3 = df[df["auction_rounds"] > 3]
+    k = server.get_auction_kpis(min_rounds=4)
+    assert k["vehicles"] == len(over3)
+    assert k["sold"] + k["unsold"] == k["vehicles"]
+    assert k["unsold"] == int((~over3["sold"]).sum())
+    k = server.get_auction_kpis(min_rounds=2, max_rounds=3)
+    assert k["vehicles"] == int(df["auction_rounds"].between(2, 3).sum())
+    by_rounds = server.get_auction_kpis(group_by="auction_rounds")
+    assert sum(v["vehicles"] for v in by_rounds.values()) == len(df)
+
+    r = server.find_unsold_vehicles(min_rounds=4, limit=5)
+    assert r["total_matching"] == int((~over3["sold"]).sum())
+    assert r["shown"] == 5 and len(r["vehicles"]) == 5 and "note" in r
+    assert all(v["auction_rounds"] >= 4 and v["reason"] for v in r["vehicles"])
+
+    r = server.find_unsold_vehicles(min_rounds=1, max_rounds=1, include_sold=True, limit=10_000)
+    one = df[df["auction_rounds"] == 1]
+    assert r["total_matching"] == len(one) == r["shown"] and "note" not in r
+    sold = [v for v in r["vehicles"] if v["status"] == "sold"]
+    assert len(sold) == int(one["sold"].sum())
+    assert all(v["reason"] is None and v["next_action"] is None for v in sold)
+    json.dumps(r)  # must be plain JSON for the MCP client
+
+
 async def test_end_to_end():
     params = StdioServerParameters(command=sys.executable, args=["server.py"])
     async with stdio_client(params) as (r, w):
@@ -84,6 +111,8 @@ async def test_end_to_end():
                                ("get_auction_kpis", {"group_by": "make"}),
                                ("analyze_unsold_reasons", {}),
                                ("find_unsold_vehicles", {"min_rounds": 3, "limit": 3}),
+                               ("find_unsold_vehicles", {"min_rounds": 3, "include_sold": True, "limit": 3}),
+                               ("get_auction_kpis", {"min_rounds": 4}),
                                ("get_vehicle", {"vehicle_id": "V100007"}),
                                ("estimate_remedy_potential", {})]:
                 res = await s.call_tool(name, args)
@@ -103,6 +132,7 @@ if __name__ == "__main__":
     test_classify_rules()
     test_remedy_potential()
     test_sold_matches_prices()
+    test_rounds_filter_and_counts()
     print("Unit tests passed.")
     asyncio.run(test_end_to_end())
     print("\nAll tests passed.")
