@@ -6,12 +6,25 @@ used-car auctions: KPIs, unsold vehicles, likely reasons and next actions.
 Data: data/auctions.csv (synthetic demo data, see generate_data.py).
 Run:  uv run server.py   (or: python server.py)
 """
+import tomllib
 from pathlib import Path
 
 import pandas as pd
 from mcp.server.mcpserver import MCPServer
 
 DATA_PATH = Path(__file__).parent / "data" / "auctions.csv"
+CONFIG_PATH = Path(__file__).parent / "config.toml"
+
+
+def load_config(path: Path = CONFIG_PATH) -> dict:
+    """Rule thresholds and remedy assumptions, kept in config.toml so they can be tuned without code changes."""
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+CONFIG = load_config()
+RULES = CONFIG["rules"]
+REMEDIES = CONFIG["remedies"]
 
 mcp = MCPServer("auction-ops", instructions="Answers operational questions about used-car auctions: KPIs, unsold vehicles, likely reasons and next actions. Data is synthetic demo data.")
 
@@ -31,21 +44,23 @@ def filter_df(df: pd.DataFrame, make: str | None, country: str | None, fuel: str
     return df
 
 
-def classify(row: pd.Series) -> str:
-    """Rule-based reason why a vehicle did not sell. Rules decide; the AI explains."""
-    gap = row["highest_bid_eur"] / row["reserve_price_eur"]
+def classify(row: pd.Series, rules: dict = RULES) -> str:
+    """Rule-based reason why a vehicle did not sell. Rules decide; the AI explains.
+    Thresholds come from config.toml [rules]."""
+    ratio = row["highest_bid_eur"] / row["reserve_price_eur"]
     if not row["photos_complete"]:
         return "Incomplete listing"
-    if gap >= 0.92:
+    if ratio >= rules["reserve_close_ratio"]:
         return "Reserve slightly too high"
-    if row["condition_grade"] >= 4:
+    if row["condition_grade"] >= rules["weak_condition_grade"]:
         return "Weak condition report"
     return "Low demand / pricing gap"
 
 
+_close_pct = round((1 - RULES["reserve_close_ratio"]) * 100)
 ACTIONS = {
     "Incomplete listing": "Complete photos and data before the next auction round.",
-    "Reserve slightly too high": "Bid is within 8% of the reserve: propose a counter-offer or a small reserve adjustment to the seller.",
+    "Reserve slightly too high": f"Bid is within {_close_pct}% of the reserve: propose a counter-offer or a small reserve adjustment to the seller.",
     "Weak condition report": "Check whether a small repair pays off, or target buyers who specialise in damaged vehicles.",
     "Low demand / pricing gap": "Review the reserve against recent transaction prices for this model; consider a different auction format or market.",
 }
@@ -120,6 +135,53 @@ def analyze_unsold_reasons(make: str | None = None, country: str | None = None) 
             "suggested_action": ACTIONS[reason],
         }
     return dict(sorted(out.items(), key=lambda kv: kv[1]["vehicles"], reverse=True))
+
+
+def remedy_potential(unsold: pd.DataFrame, rules: dict = RULES, remedies: dict = REMEDIES) -> dict:
+    """Estimated euro potential per remedy for a set of unsold vehicles.
+
+    Per reason: expected extra sales = vehicles x success_rate, sales value unlocked =
+    sum of current highest bids x success_rate, remedy cost = vehicles x cost per vehicle,
+    net potential = sales value unlocked - remedy cost. Assumptions come from config.toml.
+    """
+    unsold = unsold.copy()
+    unsold["reason"] = unsold.apply(classify, axis=1, rules=rules)
+    out = {}
+    for reason, g in unsold.groupby("reason"):
+        a = remedies[reason]
+        value = float(g["highest_bid_eur"].sum()) * a["success_rate"]
+        cost = len(g) * a["cost_per_vehicle_eur"]
+        out[reason] = {
+            "vehicles": int(len(g)),
+            "expected_extra_sales": round(len(g) * a["success_rate"], 1),
+            "sales_value_unlocked_eur": int(round(value)),
+            "remedy_cost_eur": int(round(cost)),
+            "net_potential_eur": int(round(value - cost)),
+            "assumptions": {"success_rate": a["success_rate"], "cost_per_vehicle_eur": a["cost_per_vehicle_eur"]},
+            "suggested_action": ACTIONS[reason],
+        }
+    return dict(sorted(out.items(), key=lambda kv: kv[1]["net_potential_eur"], reverse=True))
+
+
+@mcp.tool()
+def estimate_remedy_potential(make: str | None = None, country: str | None = None) -> dict:
+    """Estimated euro potential per remedy for unsold vehicles (missing photos, reserve too
+    high, weak condition, low demand), sorted by net potential, largest first.
+
+    For each reason: vehicles, expected extra sales, sales value unlocked (current highest
+    bid x success rate), remedy cost and net potential in EUR. These are estimates based on
+    assumptions in config.toml, not forecasts; always state the assumptions when answering.
+    """
+    df = filter_df(load(), make, country, None)
+    unsold = df[~df["sold"]]
+    if unsold.empty:
+        return {"message": "No unsold vehicles for these filters."}
+    by_reason = remedy_potential(unsold)
+    return {
+        "by_reason": by_reason,
+        "total_net_potential_eur": sum(v["net_potential_eur"] for v in by_reason.values()),
+        "note": "Estimates based on illustrative assumptions in config.toml (success rate and cost per remedy). Expected sale price = current highest bid.",
+    }
 
 
 @mcp.tool()

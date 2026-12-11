@@ -1,0 +1,30 @@
+# Rule thresholds and remedy assumptions for the Auction Ops MCP server.
+# All numbers are illustrative assumptions for the demo data, not calibrated
+# on real data. Change them here; no code change is needed.
+
+[rules]
+# "Reserve slightly too high" when best bid / reserve is at least this ratio.
+reserve_close_ratio = 0.92
+# "Weak condition report" when condition grade is at least this (1 = very good, 5 = poor).
+weak_condition_grade = 4
+
+# Remedy assumptions per unsold reason, used by estimate_remedy_potential.
+#   success_rate          share of vehicles expected to sell after the remedy (0..1)
+#   cost_per_vehicle_eur  what the remedy costs per vehicle (photos, repair, ...)
+# Expected sale price = current highest bid (what buyers already offer).
+
+[remedies."Incomplete listing"]
+success_rate = 0.5
+cost_per_vehicle_eur = 40
+
+[remedies."Reserve slightly too high"]
+success_rate = 0.6
+cost_per_vehicle_eur = 0
+
+[remedies."Weak condition report"]
+success_rate = 0.3
+cost_per_vehicle_eur = 350
+
+[remedies."Low demand / pricing gap"]
+success_rate = 0.15
+cost_per_vehicle_eur = 0
