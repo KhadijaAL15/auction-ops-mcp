@@ -63,6 +63,14 @@ def test_remedy_potential():
                          "Weak condition report", "Low demand / pricing gap"], "sorted by net potential"
 
 
+def test_sold_matches_prices():
+    """A vehicle is sold exactly when its highest bid meets or beats the reserve (bid == reserve sells)."""
+    df = pd.read_csv("data/auctions.csv")
+    should_sell = df["highest_bid_eur"] >= df["reserve_price_eur"]
+    wrong = df.loc[df["sold"] != should_sell, "vehicle_id"].tolist()
+    assert not wrong, f"'sold' does not match bid >= reserve for: {wrong}"
+
+
 async def test_end_to_end():
     params = StdioServerParameters(command=sys.executable, args=["server.py"])
     async with stdio_client(params) as (r, w):
@@ -94,6 +102,7 @@ if __name__ == "__main__":
     test_config_loaded()
     test_classify_rules()
     test_remedy_potential()
+    test_sold_matches_prices()
     print("Unit tests passed.")
     asyncio.run(test_end_to_end())
     print("\nAll tests passed.")

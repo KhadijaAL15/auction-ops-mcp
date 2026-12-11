@@ -26,7 +26,11 @@ reserve = market_value * rng.normal(0.93, 0.08, N)          # some sellers ask t
 demand = np.array([make_demand[m] for m in make])
 bid_factor = demand * (1 - 0.06 * (~photos_complete)) * (1 - 0.035 * np.clip(condition - 2, 0, None)) * rng.normal(1.0, 0.07, N)
 highest_bid = market_value * bid_factor
-sold = highest_bid >= reserve
+# Round to whole 10 EUR first, then decide "sold" on the rounded prices that end up in the CSV.
+# Comparing unrounded values marked cars as unsold whose bid equals the reserve in the data.
+reserve = reserve.round(-1).astype(int)
+highest_bid = highest_bid.round(-1).astype(int)
+sold = highest_bid >= reserve  # a bid that meets the reserve exactly is a sale
 auction_rounds = np.where(sold, rng.choice([1, 2, 3], N, p=[.7, .22, .08]), rng.choice([1, 2, 3, 4], N, p=[.3, .3, .25, .15]))
 days_in_inventory = (auction_rounds * rng.normal(6, 2, N) + rng.normal(4, 2, N)).clip(1).round()
 inspection_hours = rng.gamma(2.0, 14, N).round(1)
@@ -42,8 +46,8 @@ df = pd.DataFrame({
     "mileage_km": km.astype(int),
     "condition_grade": condition,
     "photos_complete": photos_complete,
-    "reserve_price_eur": reserve.round(-1).astype(int),
-    "highest_bid_eur": highest_bid.round(-1).astype(int),
+    "reserve_price_eur": reserve,
+    "highest_bid_eur": highest_bid,
     "sold": sold,
     "auction_rounds": auction_rounds,
     "days_in_inventory": days_in_inventory.astype(int),
