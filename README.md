@@ -95,6 +95,20 @@ Asking Claude Desktop *"how many unsold vehicles?"*:
 
 `estimate_remedy_potential` puts a euro figure on each lever. With the default assumptions, closing the small reserve gaps has the largest net potential, followed by completing missing photos.
 
+## Example: finding patterns
+
+A follow-up conversation in Claude Desktop. First: *"how many vehicles went through more than 3 auction rounds?"*
+
+![Claude: 132 vehicles went through 4 auction rounds, all still unsold](docs/pattern-1-four-rounds.png)
+
+Then: *"do you find a pattern which cars specifically stay the longest in the inventory from these cars?"* Claude compares country, make, condition and fuel, says how much to trust each signal, and concludes that the long stays look more like a pricing problem than a type-of-car problem.
+
+![Claude comparing days in inventory by country, make, condition grade and fuel](docs/pattern-2-analysis.png)
+
+![Claude's conclusion: mostly a pricing problem, German sellers worth a closer look](docs/pattern-3-conclusion.png)
+
+*The data is synthetic, so these patterns are illustrative only. The point is the workflow: the server supplies the numbers, the AI explains them and says how sure it is, and a person decides what to check next.*
+
 ## Next steps for real use
 
 - Replace the CSV with a read-only connection to the auction database or data warehouse.
@@ -111,7 +125,7 @@ Asking Claude Desktop *"how many unsold vehicles?"*:
 | `generate_data.py` | Creates the synthetic dataset (a car counts as sold when its best bid meets or beats the reserve) |
 | `data/auctions.csv` | Synthetic demo data |
 | `DATA_DICTIONARY.md` | Columns and rules |
-| `docs/` | Screenshot for this README |
+| `docs/` | Screenshots for this README |
 | `test_server.py` | Unit tests for the rules, the estimates and the sold flag in the data, then starts the server over stdio and calls every tool |
 | `.github/workflows/tests.yml` | Runs the tests on GitHub on every push and pull request |
 
