@@ -99,14 +99,15 @@ def get_auction_kpis(make: str | None = None, country: str | None = None,
                      max_rounds: int | None = None, group_by: str | None = None) -> dict:
     """Core auction KPIs for ALL vehicles (sold and unsold), optionally filtered by make,
     seller country, fuel and number of auction rounds, and optionally broken down by one
-    column (make, seller_country, fuel, condition_grade, auction_rounds).
+    column (make, seller_country, fuel, condition_grade, auction_rounds, or evaluator_id /
+    region of the inspection, taken from the inspection orders).
 
     Rounds filters are inclusive: "more than 3 rounds" = min_rounds=4, "at most 2" = max_rounds=2.
     Use this for "how many vehicles ..." questions: it returns exact counts (vehicles, sold,
     unsold) plus sales rate, average bid-to-reserve ratio, average auction rounds and
     average days in inventory.
     """
-    allowed = {"make", "seller_country", "fuel", "condition_grade", "auction_rounds"}
+    allowed = {"make", "seller_country", "fuel", "condition_grade", "auction_rounds", "evaluator_id", "region"}
     if group_by and group_by not in allowed:
         return {"error": f"group_by must be one of {sorted(allowed)}"}
     df = load()
@@ -128,6 +129,9 @@ def get_auction_kpis(make: str | None = None, country: str | None = None,
             "median_inspection_hours": round(float(d["inspection_hours"].median()), 1),
         }
 
+    if group_by in ("evaluator_id", "region"):
+        # Who inspected the vehicle, and where, comes from the inspection orders.
+        df = df.merge(load_orders()[["vehicle_id", "evaluator_id", "region"]], on="vehicle_id", how="left")
     if group_by:
         result = {str(k): kpis(g) for k, g in df.groupby(group_by)}
         return dict(sorted(result.items(), key=lambda kv: kv[1]["sales_rate"]))
@@ -327,24 +331,66 @@ def filter_region(df: pd.DataFrame, region: str | None) -> pd.DataFrame:
     return df
 
 
+def weekend_hours(start: pd.Timestamp, end: pd.Timestamp) -> float:
+    """Hours between start and end that fall on a Saturday or Sunday."""
+    if pd.isna(start) or pd.isna(end) or end <= start:
+        return 0.0
+    total, day = 0.0, start.normalize()
+    while day < end:
+        if day.weekday() >= 5:
+            total += (min(end, day + pd.Timedelta(days=1)) - max(start, day)).total_seconds() / 3600
+        day += pd.Timedelta(days=1)
+    return total
+
+
+def sla_hours(start: pd.Timestamp, end: pd.Timestamp, inv: dict = INV) -> float:
+    """Hours on the SLA clock: calendar hours, minus weekends if sla_count_weekends is false."""
+    h = (end - start).total_seconds() / 3600
+    if not inv.get("sla_count_weekends", True):
+        h -= weekend_hours(start, end)
+    return h
+
+
+def sla_deadline(start: pd.Timestamp, inv: dict = INV) -> pd.Timestamp:
+    """When the SLA runs out for an order registered at start."""
+    left, t = float(inv["sla_hours_to_inspection"]), start
+    if inv.get("sla_count_weekends", True):
+        return start + pd.Timedelta(hours=left)
+    while True:  # walk forward day by day, skipping weekend hours
+        day_end = t.normalize() + pd.Timedelta(days=1)
+        if t.weekday() >= 5:
+            t = day_end
+            continue
+        step = (day_end - t).total_seconds() / 3600
+        if step >= left:
+            return t + pd.Timedelta(hours=left)
+        left -= step
+        t = day_end
+
+
 def delay_status(row: pd.Series, inv: dict = INV, as_of: pd.Timestamp = AS_OF) -> tuple[str, str | None]:
     """SLA risk of an open order, and the rule-based reason if it is late or at risk.
 
-    Risk: "breached" when older than the SLA, "at risk" when older than at_risk_hours or when the
-    booked appointment lies after the SLA deadline, otherwise "ok". Thresholds from config.toml."""
-    age = (as_of - row["registered_at"]).total_seconds() / 3600
-    deadline = row["registered_at"] + pd.Timedelta(hours=inv["sla_hours_to_inspection"])
+    Risk: "breached" when older than the SLA, "at risk" when older than at_risk_hours, when the
+    booked appointment lies after the SLA deadline, or when the appointment passed more than
+    appointment_grace_hours ago without an inspection; otherwise "ok". Thresholds from config.toml,
+    and the SLA clock skips weekends if sla_count_weekends is false."""
+    age = sla_hours(row["registered_at"], as_of, inv)
+    deadline = sla_deadline(row["registered_at"], inv)
     planned = row["planned_inspection_at"]
-    late_plan = row["status"] == "scheduled" and pd.notna(planned) and planned > deadline
+    scheduled = row["status"] == "scheduled" and pd.notna(planned)
+    late_plan = scheduled and planned > deadline
+    passed = scheduled and planned < as_of
+    overdue = passed and (as_of - planned) > pd.Timedelta(hours=inv.get("appointment_grace_hours", 0))
     if age > inv["sla_hours_to_inspection"]:
         risk = "breached"
-    elif age >= inv["at_risk_hours"] or late_plan:
+    elif age >= inv["at_risk_hours"] or late_plan or overdue:
         risk = "at risk"
     else:
         return "ok", None
     if row["status"] == "registered":
         reason = "Not scheduled yet"
-    elif pd.notna(planned) and planned < as_of:
+    elif passed:
         # The visit log and cancellations tell a finished-but-not-uploaded inspection from a no-show.
         if pd.notna(row.get("visit_logged_at")):
             reason = "Visit logged, report missing"
@@ -363,7 +409,8 @@ def open_orders(df: pd.DataFrame) -> pd.DataFrame:
     """Open orders with age, hours left until the SLA deadline, risk, reason and next action."""
     o = df[df["status"].isin(OPEN_STATUSES)].copy()
     o["age_hours"] = hours_between(o["registered_at"], AS_OF).round(1)
-    o["hours_left_to_sla"] = (INV["sla_hours_to_inspection"] - o["age_hours"]).round(1)
+    sla_clock = o["registered_at"].map(lambda t: sla_hours(t, AS_OF))
+    o["hours_left_to_sla"] = (INV["sla_hours_to_inspection"] - sla_clock).round(1)
     if o.empty:
         o["risk"] = o["reason"] = o["next_action"] = None
         return o
@@ -391,6 +438,7 @@ def process_kpis(d: pd.DataFrame) -> dict:
     """Process KPIs for a set of orders: volume, open backlog, time to inspection, SLA compliance."""
     done = d[d["inspected_at"].notna()]
     tti = hours_between(done["registered_at"], done["inspected_at"])
+    sla_clock = pd.Series([sla_hours(a, b) for a, b in zip(done["registered_at"], done["inspected_at"])], dtype=float)
     ttl = hours_between(done["registered_at"], done["listed_at"]).dropna()
     o = open_orders(d)
     out = {
@@ -415,7 +463,7 @@ def process_kpis(d: pd.DataFrame) -> dict:
         out.update({
             "median_hours_to_inspection": round(float(tti.median()), 1),
             "p90_hours_to_inspection": round(float(tti.quantile(0.9)), 1),
-            "sla_compliance": round(float((tti <= INV["sla_hours_to_inspection"]).mean()), 3),
+            "sla_compliance": round(float((sla_clock <= INV["sla_hours_to_inspection"]).mean()), 3),
             "median_hours_to_listing": round(float(ttl.median()), 1) if len(ttl) else None,
         })
     return out
@@ -439,7 +487,8 @@ def get_inventory_kpis(region: str | None = None, group_by: str | None = None) -
     if err := check_region(df, region):
         return {"error": err}
     df = filter_region(df, region)
-    meta = {"as_of": fmt(AS_OF), "sla_hours_to_inspection": INV["sla_hours_to_inspection"]}
+    meta = {"as_of": fmt(AS_OF), "sla_hours_to_inspection": INV["sla_hours_to_inspection"],
+            "sla_counts_weekends": INV.get("sla_count_weekends", True)}
     if group_by:
         groups = {str(k): process_kpis(g) for k, g in df.groupby(group_by)}
         key = lambda kv: kv[1].get("sla_compliance", 1.0)
@@ -522,7 +571,9 @@ def find_sla_breaches(region: str | None = None) -> dict:
     return {
         "as_of": fmt(AS_OF),
         "sla_hours_to_inspection": INV["sla_hours_to_inspection"],
+        "sla_counts_weekends": INV.get("sla_count_weekends", True),
         "at_risk_hours": INV["at_risk_hours"],
+        "appointment_grace_hours": INV.get("appointment_grace_hours", 0),
         "total_at_risk_or_breached": int(len(late)),
         "by_reason": dict(sorted(by_reason.items(), key=lambda kv: kv[1]["orders"], reverse=True)),
         "by_region": dict(sorted(by_region.items(), key=lambda kv: kv[1]["at_risk_or_breached"], reverse=True)),
@@ -816,7 +867,7 @@ def get_vehicle_timeline(vehicle_id: str) -> dict:
     if pd.notna(rec["inspected_at"]):
         tti = (rec["inspected_at"] - rec["registered_at"]).total_seconds() / 3600
         out["hours_to_inspection"] = round(tti, 1)
-        out["within_sla"] = bool(tti <= INV["sla_hours_to_inspection"])
+        out["within_sla"] = bool(sla_hours(rec["registered_at"], rec["inspected_at"]) <= INV["sla_hours_to_inspection"])
         if pd.notna(rec["listed_at"]):
             out["hours_inspection_to_listing"] = round((rec["listed_at"] - rec["inspected_at"]).total_seconds() / 3600, 1)
         else:

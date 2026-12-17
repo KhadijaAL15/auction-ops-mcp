@@ -249,6 +249,9 @@ def test_orders_match_auctions():
     assert pipe.loc[pipe["status"] == "inspected", "qa_first_pass"].isna().all()
     open_ = o[o["status"].isin(server.OPEN_STATUSES)]
     assert open_["inspected_at"].isna().all() and (open_["registered_at"] <= server.AS_OF).all()
+    booked = o[o["planned_inspection_at"].notna()]
+    assert (booked["registered_at"] <= booked["scheduled_at"]).all(), "booked before registration"
+    assert (booked["scheduled_at"] <= booked["planned_inspection_at"]).all(), "appointment before booking"
     assert open_["report_photos"].isna().all() and open_["qa_first_pass"].isna().all()
     # a visit or cancellation is only logged for appointments that have passed
     logged = open_[open_["visit_logged_at"].notna() | open_["dealer_cancelled"]]
@@ -332,6 +335,47 @@ def test_inventory_edge_cases():
     assert "at least 1" in server.check_intake(limit=0)["error"]
     assert "at least 1" in server.get_listing_readiness(limit=0)["error"]
     assert "Unknown evaluator" in server.find_quality_issues(evaluator_id="EV-XX-9")["error"]
+
+
+def test_passed_appointment_is_flagged_early():
+    """A young order whose appointment passed without an inspection is flagged after the grace period."""
+    inv = {**INV, "appointment_grace_hours": 2}
+    d = lambda *a, **kw: server.delay_status(order(*a, **kw), inv=inv, as_of=NOW)
+    assert d(10, planned_in_h=-1) == ("ok", None)                               # inside the 2 h grace
+    assert d(10, planned_in_h=-3) == ("at risk", "No visit logged")
+    assert d(10, planned_in_h=-3, visited=True) == ("at risk", "Visit logged, report missing")
+    assert d(10, planned_in_h=-3, cancelled=True) == ("at risk", "Dealer cancelled")
+    assert d(10, status="registered") == ("ok", None)
+
+
+def test_sla_without_weekends():
+    fri = pd.Timestamp("2026-10-30 15:23")                                     # a Friday
+    assert server.weekend_hours(fri, fri + pd.Timedelta(days=3)) == 48           # all of Sat + Sun
+    assert server.weekend_hours(pd.Timestamp("2026-11-02 08:00"), pd.Timestamp("2026-11-03 08:00")) == 0
+    on = {**INV, "sla_count_weekends": True}
+    off = {**INV, "sla_count_weekends": False}
+    assert server.sla_deadline(fri, on) == fri + pd.Timedelta(hours=48)
+    assert server.sla_deadline(fri, off) == pd.Timestamp("2026-11-03 15:23")     # Tuesday, weekend skipped
+    assert server.sla_deadline(pd.Timestamp("2026-10-31 10:00"), off) == pd.Timestamp("2026-11-04 00:00")  # Sat start: clock runs from Monday 00:00
+    tue = pd.Timestamp("2026-11-03 09:59")
+    assert round(server.sla_hours(fri, tue, on), 1) == 90.6 and round(server.sla_hours(fri, tue, off), 1) == 42.6
+    # the same Friday order is breached with weekends counted, but only at risk without them
+    row = pd.Series({"registered_at": fri, "status": "registered", "planned_inspection_at": pd.NaT})
+    mon_noon = pd.Timestamp("2026-11-02 12:00")
+    assert server.delay_status(row, inv=on, as_of=mon_noon)[0] == "breached"
+    assert server.delay_status(row, inv=off, as_of=mon_noon) == ("ok", None)    # 20.6 h on the SLA clock
+    # default config counts weekends, so nothing changes unless switched off
+    assert server.INV["sla_count_weekends"] is True
+
+
+def test_auction_kpis_by_evaluator():
+    by_eval = server.get_auction_kpis(group_by="evaluator_id")
+    assert sum(v["vehicles"] for v in by_eval.values()) == len(pd.read_csv("data/auctions.csv"))
+    assert all(k.startswith("EV-") for k in by_eval)
+    rates = [v["sales_rate"] for v in by_eval.values()]
+    assert rates == sorted(rates)
+    by_region = server.get_auction_kpis(group_by="region", make="BMW")
+    assert sum(v["vehicles"] for v in by_region.values()) == server.get_auction_kpis(make="BMW")["vehicles"]
 
 
 QC = {"min_report_photos": 30, "max_km_per_year": 40000, "min_km_per_year": 1000, "min_dealer_photos": 4}

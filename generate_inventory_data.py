@@ -85,6 +85,9 @@ is_scheduled = rng.random(m) < np.clip(0.35 + age_h / 100, 0, 0.9)
 plan_after_h = rng.gamma(2.0, 14, m)
 plan_after_h[o_region == "DE-West"] *= 1.6
 o_planned = working_hours(o_registered + hours(age_h * 0.6 + plan_after_h))  # some planned too late
+# Moving a time into working hours can make it earlier than the booking itself: then take the next day.
+o_scheduled = pd.Series(o_registered + hours(age_h * 0.5))
+o_planned = o_planned.where(o_planned >= o_scheduled, o_planned + pd.Timedelta(days=1))
 o_evaluator = evaluator_for(o_region)
 open_ = pd.DataFrame({
     "order_id": [f"O{200000 + n + i}" for i in range(m)],
@@ -93,7 +96,7 @@ open_ = pd.DataFrame({
     "make": rng.choice(sorted(auctions["make"].unique()), m),
     "status": np.where(is_scheduled, "scheduled", "registered"),
     "registered_at": o_registered.round("min"),
-    "scheduled_at": pd.Series(o_registered + hours(age_h * 0.5)).where(is_scheduled).dt.round("min"),
+    "scheduled_at": o_scheduled.where(is_scheduled).dt.round("min"),
     "planned_inspection_at": pd.Series(o_planned).where(is_scheduled).dt.round("min"),
     "evaluator_id": pd.Series(o_evaluator).where(is_scheduled),
     "inspected_at": pd.NaT,

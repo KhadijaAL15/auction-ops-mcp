@@ -72,7 +72,7 @@ flowchart LR
 | `get_listing_readiness` | Inspected vehicles not listed yet (waiting for QA, in rework, ready), longest waiting first, each with a blocker, report issues and next action; flags those past the 24-hour listing target. |
 | `get_vehicle_timeline` | One vehicle from registration to listing (visit, inspection, QA), with hours between steps, SLA status, missing data and blockers, followed by its auction result. |
 
-**Why is an order late?** Rule-based, checked in this order: *not scheduled yet* → a past appointment, split by the visit log into *visit logged, report missing* (the evaluator was there, only the upload is missing), *dealer cancelled* and *no visit logged* (possible no-show) → *appointment after SLA* (booked later than the deadline) → *waiting for appointment*. Each reason has a next action, so a finished-but-not-uploaded inspection is never rebooked by mistake.
+**Why is an order late?** Rule-based, checked in this order: *not scheduled yet* → a past appointment, split by the visit log into *visit logged, report missing* (the evaluator was there, only the upload is missing), *dealer cancelled* and *no visit logged* (possible no-show) → *appointment after SLA* (booked later than the deadline) → *waiting for appointment*. Each reason has a next action, so a finished-but-not-uploaded inspection is never rebooked by mistake. An appointment that passed more than 2 hours ago without an inspection is flagged at once, even if the order is still young.
 
 **Report quality** is checked by rules too: at least 30 photos, plausible mileage for the vehicle's age (1,000 to 40,000 km per year), and a passed VIN / mileage check.
 
@@ -80,7 +80,7 @@ flowchart LR
 
 | Tool | What it does |
 |---|---|
-| `get_auction_kpis` | Exact counts (vehicles, sold, unsold), sales rate, bid-to-reserve ratio, auction rounds, days in inventory, inspection time. Filter by make, country, fuel and number of auction rounds (`min_rounds` / `max_rounds`); break down by one dimension, including `auction_rounds`. |
+| `get_auction_kpis` | Exact counts (vehicles, sold, unsold), sales rate, bid-to-reserve ratio, auction rounds, days in inventory, inspection time. Filter by make, country, fuel and number of auction rounds (`min_rounds` / `max_rounds`); break down by one dimension, including `auction_rounds`, or by `evaluator_id` / `region` of the inspection (to compare evaluators' auction results). |
 | `find_unsold_vehicles` | Unsold vehicles within a range of auction rounds (`min_rounds` / `max_rounds`), longest in inventory first, each with price gap, likely reason and next action. `include_sold=true` lists sold vehicles too. Always returns `total_matching`, the exact count, even when the list is cut off at `limit`. |
 | `analyze_unsold_reasons` | Groups all unsold vehicles by reason: count, share, total price gap in EUR, suggested action. Shows the biggest lever. |
 | `estimate_remedy_potential` | Estimated euro potential per remedy (missing photos, reserve too high, weak condition, low demand): expected extra sales, sales value unlocked, remedy cost and net potential. Sorted by net potential. |
@@ -92,7 +92,7 @@ Rounds filters are inclusive: "more than 3 rounds" is `min_rounds=4`. Because ev
 
 ## Configuration
 
-The inventory SLA (48 hours from registration to inspection), the early-warning age (36 hours), the working day for utilization and the demo date ("today" in the data) are in `config.toml` under `[inventory]`. The quality rules (minimum photos, mileage range, listing target of 24 hours) are under `[quality]`.
+The inventory SLA (48 hours from registration to inspection), the early-warning age (36 hours), the grace period for passed appointments (2 hours), the working day for utilization and the demo date ("today" in the data) are in `config.toml` under `[inventory]`. `sla_count_weekends` decides whether Saturdays and Sundays count towards the SLA: `true` by default; set it to `false` and a Friday registration has until Tuesday. The quality rules (minimum photos, mileage range, listing target of 24 hours) are under `[quality]`.
 
 Rule thresholds (e.g. "best bid at least 92 % of the reserve") and the remedy assumptions (success rate and cost per vehicle) live in `config.toml`, not in the code. Ops can tune them without touching Python, and every estimate states the assumptions it used.
 

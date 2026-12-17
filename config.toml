@@ -39,6 +39,12 @@ sla_hours_to_inspection = 48
 at_risk_hours = 36
 # Working hours per evaluator per day, for utilization.
 workday_hours = 8
+# A booked appointment that passed more than this many hours ago without an inspection is
+# flagged (at least "at risk"), however young the order is.
+appointment_grace_hours = 2
+# true: the SLA counts calendar hours, weekends included (default).
+# false: Saturdays and Sundays do not count towards the SLA (a Friday registration gets until Tuesday).
+sla_count_weekends = true
 
 # Quality checks after the inspection and listing readiness (find_quality_issues, get_listing_readiness, check_intake).
 [quality]
