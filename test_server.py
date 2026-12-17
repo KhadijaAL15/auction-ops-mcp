@@ -378,6 +378,67 @@ def test_auction_kpis_by_evaluator():
     assert sum(v["vehicles"] for v in by_region.values()) == server.get_auction_kpis(make="BMW")["vehicles"]
 
 
+def test_auction_filters_evaluator_and_grade():
+    df = server.with_inspection(pd.read_csv("data/auctions.csv"))
+    sub = df[(df["evaluator_id"] == "EV-DE-South-2") & (df["condition_grade"] == 3)]
+    k = server.get_auction_kpis(evaluator_id=" ev-de-south-2 ", condition_grade=3)
+    assert k["vehicles"] == len(sub) and k["sold"] == int(sub["sold"].sum())
+    by_grade = server.get_auction_kpis(evaluator_id="EV-DE-South-2", group_by="condition_grade")
+    assert sum(v["vehicles"] for v in by_grade.values()) == int((df["evaluator_id"] == "EV-DE-South-2").sum())
+    assert by_grade["3"]["vehicles"] == len(sub)
+    assert server.get_auction_kpis(condition_grade=5)["vehicles"] == int((df["condition_grade"] == 5).sum())
+    assert "condition_grade must be one of" in server.get_auction_kpis(condition_grade=9)["error"]
+    assert "Unknown evaluator" in server.get_auction_kpis(evaluator_id="EV-XX-1")["error"]
+
+
+def test_grade_adjusted_math():
+    # Grade 1 sells 3 of 4, grade 5 sells 1 of 4. A has only grade-5 cars, B only grade-1 cars.
+    df = pd.DataFrame({
+        "evaluator_id": ["A", "A", "A", "B", "B", "B", "C", "C"],
+        "condition_grade": [5, 5, 5, 1, 1, 1, 1, 5],
+        "sold": [True, False, False, True, True, True, False, False],
+    })
+    out = server.grade_adjusted(df)
+    a, b, c = out["A"], out["B"], out["C"]
+    assert a["sales_rate"] == round(1 / 3, 3) and a["expected_from_grade_mix"] == 0.25   # low rate, but hard cars
+    assert a["grade_adjusted_difference_pts"] == round((1 / 3 - 0.25) * 100, 1)
+    assert b["expected_from_grade_mix"] == 0.75 and b["grade_adjusted_difference_pts"] == 25.0
+    assert c["expected_from_grade_mix"] == 0.5 and c["grade_adjusted_difference_pts"] == -50.0
+    assert a["margin_pts"] == round(1.96 * (3 * 0.25 * 0.75) ** 0.5 / 3 * 100, 1)
+    assert list(out) == ["C", "A", "B"], "sorted from most below expected"
+    assert c["by_grade"][1] == {"vehicles": 1, "sales_rate": 0.0, "all_evaluators": 0.75}
+
+
+def test_compare_evaluator_sales():
+    r = server.compare_evaluator_sales()
+    assert r["vehicles"] == len(pd.read_csv("data/auctions.csv"))
+    ev = r["by_evaluator"]
+    assert sum(v["vehicles"] for v in ev.values()) == r["vehicles"]
+    # weighted by vehicles, actual and expected rates average out to the same overall rate
+    tot = lambda key: sum(v[key] * v["vehicles"] for v in ev.values()) / r["vehicles"]
+    assert abs(tot("sales_rate") - tot("expected_from_grade_mix")) < 0.002
+    assert all(v["verdict"] in {"better than expected", "worse than expected", "within normal variation"} for v in ev.values())
+    assert server.compare_evaluator_sales(make="BMW")["vehicles"] == server.get_auction_kpis(make="BMW")["vehicles"]
+    assert "Unknown make" in server.compare_evaluator_sales(make="Ferrari")["error"]
+    json.dumps(r)
+
+
+def test_tools_agree_on_appointment_times():
+    """Every tool reads the planned inspection time from the same column, so they always show the same value."""
+    o = server.load_orders().set_index("order_id")
+    backlog = {r["order_id"]: r["planned_inspection_at"] for r in server.get_backlog(limit=10_000)["orders"]}
+    intake = {r["order_id"]: r["planned_inspection_at"] for r in server.check_intake(limit=10_000)["orders"]}
+    assert len(backlog) == len(server.open_orders(server.load_orders()))
+    for oid, planned in intake.items():
+        assert planned == backlog[oid], oid
+    for oid in ["O202035", "O202051", "O202087", "O202097"]:
+        want = server.fmt(o.loc[oid, "planned_inspection_at"])
+        assert backlog[oid] == want
+        steps = {s["step"]: s["at"] for s in server.get_vehicle_timeline(o.loc[oid, "vehicle_id"])["steps"]}
+        assert steps.get("planned inspection") == want
+    assert backlog["O202035"] == "2026-12-13 09:56"      # after its registration (12 Dec 10:36)
+
+
 QC = {"min_report_photos": 30, "max_km_per_year": 40000, "min_km_per_year": 1000, "min_dealer_photos": 4}
 
 
@@ -456,7 +517,8 @@ async def test_end_to_end():
                              "get_vehicle", "estimate_remedy_potential",
                              "get_inventory_kpis", "get_backlog", "find_sla_breaches",
                              "get_evaluator_kpis", "suggest_evaluator", "get_vehicle_timeline",
-                             "check_intake", "find_quality_issues", "get_listing_readiness"}
+                             "check_intake", "find_quality_issues", "get_listing_readiness",
+                             "compare_evaluator_sales"}
             for name, args in [("get_auction_kpis", {}),
                                ("get_auction_kpis", {"group_by": "make"}),
                                ("analyze_unsold_reasons", {}),
@@ -473,7 +535,9 @@ async def test_end_to_end():
                                ("get_vehicle_timeline", {"vehicle_id": "V100007"}),
                                ("check_intake", {"limit": 3}),
                                ("find_quality_issues", {}),
-                               ("get_listing_readiness", {"limit": 3})]:
+                               ("get_listing_readiness", {"limit": 3}),
+                               ("get_auction_kpis", {"evaluator_id": "EV-DE-South-2", "group_by": "condition_grade"}),
+                               ("compare_evaluator_sales", {"make": "BMW"})]:
                 res = await s.call_tool(name, args)
                 assert not res.is_error, f"{name} returned an error: {res.content}"
                 text = res.content[0].text

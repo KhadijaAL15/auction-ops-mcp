@@ -93,14 +93,48 @@ ACTIONS = {
 }
 
 
+def with_inspection(df: pd.DataFrame) -> pd.DataFrame:
+    """Add who inspected each auctioned vehicle, and in which region, from the inspection orders."""
+    return df.merge(load_orders()[["vehicle_id", "evaluator_id", "region"]], on="vehicle_id", how="left")
+
+
+def check_auction_extras(df: pd.DataFrame, evaluator_id: str | None, condition_grade: int | None) -> str | None:
+    if condition_grade is not None and condition_grade not in set(df["condition_grade"]):
+        return f"condition_grade must be one of {sorted(int(g) for g in df['condition_grade'].unique())} (1 = very good, 5 = poor)."
+    if evaluator_id and evaluator_id.strip():
+        known = sorted(df["evaluator_id"].dropna().unique())
+        if evaluator_id.strip().lower() not in {k.lower() for k in known}:
+            return f"Unknown evaluator '{evaluator_id}'. Known values: {', '.join(known)}."
+    return None
+
+
+def auction_kpis(d: pd.DataFrame) -> dict:
+    return {
+        "vehicles": int(len(d)),
+        "sold": int(d["sold"].sum()),
+        "unsold": int((~d["sold"]).sum()),
+        "sales_rate": round(float(d["sold"].mean()), 3),
+        "avg_bid_to_reserve": round(float((d["highest_bid_eur"] / d["reserve_price_eur"]).mean()), 3),
+        "avg_auction_rounds": round(float(d["auction_rounds"].mean()), 2),
+        "avg_days_in_inventory": round(float(d["days_in_inventory"].mean()), 1),
+        "median_inspection_hours": round(float(d["inspection_hours"].median()), 1),
+    }
+
+
 @mcp.tool()
 def get_auction_kpis(make: str | None = None, country: str | None = None,
                      fuel: str | None = None, min_rounds: int | None = None,
-                     max_rounds: int | None = None, group_by: str | None = None) -> dict:
+                     max_rounds: int | None = None, group_by: str | None = None,
+                     evaluator_id: str | None = None, condition_grade: int | None = None) -> dict:
     """Core auction KPIs for ALL vehicles (sold and unsold), optionally filtered by make,
-    seller country, fuel and number of auction rounds, and optionally broken down by one
-    column (make, seller_country, fuel, condition_grade, auction_rounds, or evaluator_id /
-    region of the inspection, taken from the inspection orders).
+    seller country, fuel, number of auction rounds, the evaluator who inspected the vehicle and
+    condition grade (1 = very good ... 5 = poor), and optionally broken down by one column
+    (make, seller_country, fuel, condition_grade, auction_rounds, or evaluator_id / region of the
+    inspection, taken from the inspection orders).
+
+    Combine a filter with group_by for two dimensions, e.g. evaluator_id="EV-DE-South-2" with
+    group_by="condition_grade". To compare evaluators fairly across different car mixes, use
+    compare_evaluator_sales (grade-adjusted).
 
     Rounds filters are inclusive: "more than 3 rounds" = min_rounds=4, "at most 2" = max_rounds=2.
     Use this for "how many vehicles ..." questions: it returns exact counts (vehicles, sold,
@@ -113,29 +147,78 @@ def get_auction_kpis(make: str | None = None, country: str | None = None,
     df = load()
     if err := check_filters(df, make, country, fuel, min_rounds, max_rounds):
         return {"error": err}
+    if evaluator_id or group_by in ("evaluator_id", "region"):
+        df = with_inspection(df)
+    if err := check_auction_extras(df, evaluator_id, condition_grade):
+        return {"error": err}
     df = filter_df(df, make, country, fuel, min_rounds, max_rounds)
+    if evaluator_id and evaluator_id.strip():
+        df = df[df["evaluator_id"].str.lower() == evaluator_id.strip().lower()]
+    if condition_grade is not None:
+        df = df[df["condition_grade"] == condition_grade]
     if df.empty:
         return {"message": "No vehicles match these filters."}
-
-    def kpis(d: pd.DataFrame) -> dict:
-        return {
-            "vehicles": int(len(d)),
-            "sold": int(d["sold"].sum()),
-            "unsold": int((~d["sold"]).sum()),
-            "sales_rate": round(float(d["sold"].mean()), 3),
-            "avg_bid_to_reserve": round(float((d["highest_bid_eur"] / d["reserve_price_eur"]).mean()), 3),
-            "avg_auction_rounds": round(float(d["auction_rounds"].mean()), 2),
-            "avg_days_in_inventory": round(float(d["days_in_inventory"].mean()), 1),
-            "median_inspection_hours": round(float(d["inspection_hours"].median()), 1),
-        }
-
-    if group_by in ("evaluator_id", "region"):
-        # Who inspected the vehicle, and where, comes from the inspection orders.
-        df = df.merge(load_orders()[["vehicle_id", "evaluator_id", "region"]], on="vehicle_id", how="left")
     if group_by:
-        result = {str(k): kpis(g) for k, g in df.groupby(group_by)}
+        result = {str(k): auction_kpis(g) for k, g in df.groupby(group_by)}
         return dict(sorted(result.items(), key=lambda kv: kv[1]["sales_rate"]))
-    return kpis(df)
+    return auction_kpis(df)
+
+
+def grade_adjusted(df: pd.DataFrame) -> dict:
+    """Sales rate per evaluator against what their car mix would predict.
+
+    expected = sum over grades of (their vehicles in grade g x everyone's sales rate in grade g) / their vehicles.
+    difference = actual - expected, in percentage points. margin = 1.96 x standard error of the
+    actual rate given the grade rates: a difference smaller than the margin may be chance."""
+    grade_rate = df.groupby("condition_grade")["sold"].mean()
+    out = {}
+    for eid, g in df.groupby("evaluator_id"):
+        p = g["condition_grade"].map(grade_rate)
+        n = len(g)
+        actual, expected = float(g["sold"].mean()), float(p.mean())
+        margin = 1.96 * float((p * (1 - p)).sum()) ** 0.5 / n
+        diff = actual - expected
+        out[eid] = {
+            "vehicles": int(n),
+            "sales_rate": round(actual, 3),
+            "expected_from_grade_mix": round(expected, 3),
+            "grade_adjusted_difference_pts": round(diff * 100, 1),
+            "margin_pts": round(margin * 100, 1),
+            "verdict": ("better than expected" if diff > margin else
+                        "worse than expected" if diff < -margin else "within normal variation"),
+            "share_grade_4_or_5": round(float((g["condition_grade"] >= 4).mean()), 3),
+            "by_grade": {int(k): {"vehicles": int(len(x)), "sales_rate": round(float(x["sold"].mean()), 3),
+                                  "all_evaluators": round(float(grade_rate[k]), 3)}
+                         for k, x in g.groupby("condition_grade")},
+        }
+    return dict(sorted(out.items(), key=lambda kv: kv[1]["grade_adjusted_difference_pts"]))
+
+
+@mcp.tool()
+def compare_evaluator_sales(make: str | None = None, country: str | None = None,
+                            fuel: str | None = None) -> dict:
+    """Fair comparison of auction results by evaluator, with the car mix taken out.
+
+    Condition grade drives sales much more than anything else, so an evaluator who inspects
+    more grade 4-5 cars sells less for that reason alone. For each evaluator this returns the
+    actual sales rate, the rate expected from their grade mix (everyone's sales rate per grade,
+    weighted by their cars), the grade-adjusted difference in percentage points, a margin
+    (differences inside it may be chance) and a verdict, plus the per-grade breakdown.
+    Sorted from most below expected to most above. Optional filters: make, country, fuel.
+    """
+    df = load()
+    if err := check_filters(df, make, country, fuel):
+        return {"error": err}
+    df = with_inspection(filter_df(df, make, country, fuel))
+    if df.empty:
+        return {"message": "No vehicles match these filters."}
+    rates = df.groupby("condition_grade")["sold"].mean()
+    return {
+        "vehicles": int(len(df)),
+        "sales_rate_by_grade": {int(k): round(float(v), 3) for k, v in rates.items()},
+        "by_evaluator": grade_adjusted(df),
+        "note": "difference = actual - expected sales rate in percentage points; margin is about a 95 % range. Demo data.",
+    }
 
 
 @mcp.tool()
