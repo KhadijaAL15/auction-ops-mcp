@@ -28,3 +28,14 @@ cost_per_vehicle_eur = 350
 [remedies."Low demand / pricing gap"]
 success_rate = 0.15
 cost_per_vehicle_eur = 0
+
+# Inventory process before the auction (inspection orders), used by the inventory tools.
+[inventory]
+# "Today" in the demo data. Ages and SLA status of open orders are measured from here.
+as_of = "2026-12-12T18:00"
+# Service level: an inspection should be done within this many hours after registration.
+sla_hours_to_inspection = 48
+# An open order counts as "at risk" from this age on (early warning before the SLA breaks).
+at_risk_hours = 36
+# Working hours per evaluator per day, for utilization.
+workday_hours = 8

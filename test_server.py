@@ -1,6 +1,7 @@
 """Tests for the Auction Ops MCP server. Run: uv run test_server.py
 
-1. Unit tests for the unsold-reason rules and the euro-potential estimate (small hand-made data).
+1. Unit tests for the unsold-reason rules, the euro-potential estimate, the SLA / delay rules and
+   the evaluator KPIs (small hand-made data), plus checks on the demo data.
 2. End-to-end: start the server over stdio like Claude Desktop does and call every tool.
 
 Exits with an error (non-zero) if any check fails, so GitHub Actions marks the run as failed.
@@ -191,6 +192,122 @@ def test_totals_add_up():
     assert k["vehicles"] == len(df) and k["unsold"] == unsold
 
 
+# ---------------------------------------------------------------------------
+# Inventory (process before the auction)
+# ---------------------------------------------------------------------------
+INV = {"sla_hours_to_inspection": 48, "at_risk_hours": 36}
+NOW = pd.Timestamp("2026-12-12 18:00")
+
+
+def order(age_h, status="scheduled", planned_in_h=None):
+    """An open order registered age_h hours before NOW; planned_in_h = appointment relative to NOW."""
+    planned = NOW + pd.Timedelta(hours=planned_in_h) if planned_in_h is not None else pd.NaT
+    return pd.Series({"registered_at": NOW - pd.Timedelta(hours=age_h), "status": status,
+                      "planned_inspection_at": planned})
+
+
+def test_delay_rules():
+    d = lambda *a, **kw: server.delay_status(order(*a, **kw), inv=INV, as_of=NOW)
+    assert d(10, planned_in_h=5) == ("ok", None)
+    assert d(10, status="registered") == ("ok", None)                         # young, no appointment yet
+    assert d(36, status="registered") == ("at risk", "Not scheduled yet")      # exactly at the warning age
+    assert d(48, planned_in_h=-1) == ("at risk", "Appointment missed")         # exactly 48 h is still in SLA
+    assert d(49, status="registered") == ("breached", "Not scheduled yet")
+    assert d(10, planned_in_h=40) == ("at risk", "Appointment after SLA")      # deadline in 38 h, booked in 40 h
+    assert d(40, planned_in_h=2) == ("at risk", "Waiting for appointment")
+    assert d(60, planned_in_h=-3) == ("breached", "Appointment missed")
+    # thresholds come from config, not code
+    assert server.delay_status(order(30, status="registered"), inv={**INV, "at_risk_hours": 24}, as_of=NOW)[0] == "at risk"
+
+
+def test_orders_match_auctions():
+    """Every auctioned vehicle has a finished order whose time to inspection equals its inspection_hours."""
+    a = pd.read_csv("data/auctions.csv")
+    o = server.load_orders()
+    assert o["order_id"].is_unique and o["vehicle_id"].is_unique
+    done = o[o["status"] == "listed"].merge(a, on="vehicle_id")
+    assert len(done) == len(a), "every auction vehicle needs an order"
+    tti = server.hours_between(done["registered_at"], done["inspected_at"])
+    assert (tti - done["inspection_hours"]).abs().max() < 0.05
+    assert (done["registered_at"] <= done["scheduled_at"]).all()
+    assert (done["inspected_at"] < done["listed_at"]).all()
+    assert done["listed_at"].dt.date.astype(str).eq(done["listed_date"]).all()
+    open_ = o[o["status"].isin(server.OPEN_STATUSES)]
+    assert open_["inspected_at"].isna().all() and (open_["registered_at"] <= server.AS_OF).all()
+    assert open_.loc[open_["status"] == "registered", "evaluator_id"].isna().all()
+    assert open_.loc[open_["status"] == "scheduled", "evaluator_id"].notna().all()
+
+
+def test_evaluator_kpis_math():
+    t = pd.Timestamp("2026-12-01 09:00")
+    df = pd.DataFrame({
+        "evaluator_id": ["E1", "E1", "E1", "E2"], "region": ["R", "R", "R", "R"],
+        "status": ["listed", "listed", "listed", "scheduled"],
+        "inspected_at": [t, t + pd.Timedelta(hours=2), t + pd.Timedelta(days=1), pd.NaT],
+        "inspection_minutes": [60, 60, 60, None], "travel_minutes": [30, 30, 30, None],
+    })
+    df.loc[3, "evaluator_id"] = "E1"
+    k = server.evaluator_kpis(df, workday_hours=8).loc["E1"]
+    assert k["inspections"] == 3 and k["active_days"] == 2 and k["inspections_per_active_day"] == 1.5
+    assert k["travel_time_share"] == round(90 / 270, 3)
+    assert k["utilization"] == round(270 / (2 * 8 * 60), 3)
+    assert k["open_scheduled_orders"] == 1
+
+
+def test_inventory_tools():
+    k = server.get_inventory_kpis()
+    o = server.load_orders()
+    assert k["orders"] == len(o)
+    assert k["inspected"] + k["open_not_scheduled"] + k["open_scheduled"] == k["orders"]
+    assert 0 < k["sla_compliance"] < 1
+    by = server.get_inventory_kpis(group_by="region")["by_region"]
+    assert sum(v["orders"] for v in by.values()) == len(o)
+    assert server.get_inventory_kpis(region=" de-west ")["orders"] == by["DE-West"]["orders"]
+
+    b = server.get_backlog(limit=5)
+    assert b["total_matching"] == k["open_not_scheduled"] + k["open_scheduled"] == sum(b["by_risk"].values())
+    assert b["shown"] == 5 and "note" in b
+    ages = [r["age_hours"] for r in b["orders"]]
+    assert ages == sorted(ages, reverse=True)
+    br = server.get_backlog(risk="breached", limit=1000)
+    assert br["total_matching"] == k["open_sla_breached"] and all(r["reason"] for r in br["orders"])
+    assert server.get_backlog(status="registered", limit=1000)["total_matching"] == k["open_not_scheduled"]
+    json.dumps(b)
+
+    s = server.find_sla_breaches()
+    assert s["total_at_risk_or_breached"] == k["open_at_risk"] + k["open_sla_breached"]
+    assert sum(v["orders"] for v in s["by_reason"].values()) == s["total_at_risk_or_breached"]
+    assert set(s["by_reason"]) <= set(server.DELAY_ACTIONS)
+
+    e = server.get_evaluator_kpis()
+    assert sum(v["inspections"] for v in e["evaluators"].values()) == k["inspected"]
+    json.dumps(e)
+
+    first = br["orders"][0]
+    sug = server.suggest_evaluator(first["order_id"].lower())
+    assert sug["suggested_evaluator"].startswith(f"EV-{first['region']}-")
+    assert sug["ranking"][0]["open_scheduled_orders"] == min(r["open_scheduled_orders"] for r in sug["ranking"])
+
+    t = server.get_vehicle_timeline(" v100001")
+    assert [s["step"] for s in t["steps"]] == ["registered", "scheduled", "inspected", "listed"]
+    assert "auction" in t and isinstance(t["within_sla"], bool)
+    t = server.get_vehicle_timeline(first["vehicle_id"])
+    assert "auction" not in t and t["risk"] == "breached" and t["next_action"]
+
+
+def test_inventory_edge_cases():
+    for tool in (server.get_inventory_kpis, server.get_backlog, server.find_sla_breaches, server.get_evaluator_kpis):
+        r = tool(region="Mars")
+        assert "Unknown region 'Mars'" in r["error"] and "DE-West" in r["error"], tool.__name__
+    assert "group_by must be one of" in server.get_inventory_kpis(group_by="colour")["error"]
+    assert "risk must be one of" in server.get_backlog(risk="late")["error"]
+    assert "status must be one of" in server.get_backlog(status="listed")["error"]
+    assert "at least 1" in server.get_backlog(limit=0)["error"]
+    assert "not found" in server.suggest_evaluator("O999999")["error"]
+    assert "already listed" in server.suggest_evaluator("O200000")["error"]
+    assert "not found" in server.get_vehicle_timeline("V999999")["error"]
+
+
 async def test_end_to_end():
     params = StdioServerParameters(command=sys.executable, args=["server.py"])
     async with stdio_client(params) as (r, w):
@@ -199,7 +316,9 @@ async def test_end_to_end():
             tools = {t.name for t in (await s.list_tools()).tools}
             print("TOOLS:", sorted(tools))
             assert tools == {"get_auction_kpis", "find_unsold_vehicles", "analyze_unsold_reasons",
-                             "get_vehicle", "estimate_remedy_potential"}
+                             "get_vehicle", "estimate_remedy_potential",
+                             "get_inventory_kpis", "get_backlog", "find_sla_breaches",
+                             "get_evaluator_kpis", "suggest_evaluator", "get_vehicle_timeline"}
             for name, args in [("get_auction_kpis", {}),
                                ("get_auction_kpis", {"group_by": "make"}),
                                ("analyze_unsold_reasons", {}),
@@ -207,7 +326,13 @@ async def test_end_to_end():
                                ("find_unsold_vehicles", {"min_rounds": 3, "include_sold": True, "limit": 3}),
                                ("get_auction_kpis", {"min_rounds": 4}),
                                ("get_vehicle", {"vehicle_id": "V100007"}),
-                               ("estimate_remedy_potential", {})]:
+                               ("estimate_remedy_potential", {}),
+                               ("get_inventory_kpis", {"group_by": "region"}),
+                               ("get_backlog", {"risk": "breached", "limit": 3}),
+                               ("find_sla_breaches", {}),
+                               ("get_evaluator_kpis", {"region": "DE-West"}),
+                               ("suggest_evaluator", {"order_id": "O202051"}),
+                               ("get_vehicle_timeline", {"vehicle_id": "V100007"})]:
                 res = await s.call_tool(name, args)
                 assert not res.is_error, f"{name} returned an error: {res.content}"
                 text = res.content[0].text

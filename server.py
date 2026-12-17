@@ -1,9 +1,12 @@
 """Auction Ops MCP server.
 
 Lets an AI assistant (e.g. Claude Desktop) answer operational questions about
-used-car auctions: KPIs, unsold vehicles, likely reasons and next actions.
+used-car remarketing, from the inventory process before the auction (inspection
+orders, scheduling, evaluators, SLA) to the auction (KPIs, unsold vehicles,
+likely reasons and next actions).
 
-Data: data/auctions.csv (synthetic demo data, see generate_data.py).
+Data: data/inspection_orders.csv and data/auctions.csv (synthetic demo data,
+see generate_inventory_data.py and generate_data.py).
 Run:  uv run server.py   (or: python server.py)
 """
 import tomllib
@@ -26,7 +29,7 @@ CONFIG = load_config()
 RULES = CONFIG["rules"]
 REMEDIES = CONFIG["remedies"]
 
-mcp = MCPServer("auction-ops", instructions="Answers operational questions about used-car auctions: KPIs, unsold vehicles, likely reasons and next actions. Data is synthetic demo data.")
+mcp = MCPServer("auction-ops", instructions="Answers operational questions about used-car remarketing: the inventory process before the auction (inspection orders, scheduling, evaluators, SLA) and the auction itself (KPIs, unsold vehicles, likely reasons and next actions). Data is synthetic demo data.")
 
 
 def load() -> pd.DataFrame:
@@ -274,9 +277,353 @@ def get_vehicle(vehicle_id: str) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Inventory: the process before the auction (registration -> scheduling ->
+# inspection -> listing). Data: data/inspection_orders.csv, see generate_inventory_data.py.
+# ---------------------------------------------------------------------------
+
+ORDERS_PATH = Path(__file__).parent / "data" / "inspection_orders.csv"
+INV = CONFIG["inventory"]
+AS_OF = pd.Timestamp(INV["as_of"])
+TIME_COLS = ["registered_at", "scheduled_at", "planned_inspection_at", "inspected_at", "listed_at"]
+OPEN_STATUSES = ("registered", "scheduled")
+
+DELAY_ACTIONS = {
+    "Not scheduled yet": "Assign an evaluator and book an appointment today (see suggest_evaluator).",
+    "Appointment missed": "Appointment time has passed without an inspection: call the dealer and rebook, or reassign.",
+    "Appointment after SLA": "The booked appointment is later than the SLA allows: move it up or reassign to an evaluator with capacity.",
+    "Waiting for appointment": "Appointment is within the SLA but the order is already old: confirm the appointment with the dealer.",
+}
+
+
+def load_orders() -> pd.DataFrame:
+    """Read the inspection orders fresh on every call."""
+    return pd.read_csv(ORDERS_PATH, parse_dates=TIME_COLS)
+
+
+def hours_between(start: pd.Series, end) -> pd.Series:
+    return (end - start).dt.total_seconds() / 3600
+
+
+def check_region(df: pd.DataFrame, region: str | None) -> str | None:
+    if region and region.strip():
+        known = sorted(df["region"].unique())
+        if region.strip().lower() not in {k.lower() for k in known}:
+            return f"Unknown region '{region}'. Known values: {', '.join(known)}."
+    return None
+
+
+def filter_region(df: pd.DataFrame, region: str | None) -> pd.DataFrame:
+    if region and region.strip():
+        df = df[df["region"].str.lower() == region.strip().lower()]
+    return df
+
+
+def delay_status(row: pd.Series, inv: dict = INV, as_of: pd.Timestamp = AS_OF) -> tuple[str, str | None]:
+    """SLA risk of an open order, and the rule-based reason if it is late or at risk.
+
+    Risk: "breached" when older than the SLA, "at risk" when older than at_risk_hours or when the
+    booked appointment lies after the SLA deadline, otherwise "ok". Thresholds from config.toml."""
+    age = (as_of - row["registered_at"]).total_seconds() / 3600
+    deadline = row["registered_at"] + pd.Timedelta(hours=inv["sla_hours_to_inspection"])
+    planned = row["planned_inspection_at"]
+    late_plan = row["status"] == "scheduled" and pd.notna(planned) and planned > deadline
+    if age > inv["sla_hours_to_inspection"]:
+        risk = "breached"
+    elif age >= inv["at_risk_hours"] or late_plan:
+        risk = "at risk"
+    else:
+        return "ok", None
+    if row["status"] == "registered":
+        reason = "Not scheduled yet"
+    elif pd.notna(planned) and planned < as_of:
+        reason = "Appointment missed"
+    elif late_plan:
+        reason = "Appointment after SLA"
+    else:
+        reason = "Waiting for appointment"
+    return risk, reason
+
+
+def open_orders(df: pd.DataFrame) -> pd.DataFrame:
+    """Open orders with age, hours left until the SLA deadline, risk, reason and next action."""
+    o = df[df["status"].isin(OPEN_STATUSES)].copy()
+    o["age_hours"] = hours_between(o["registered_at"], AS_OF).round(1)
+    o["hours_left_to_sla"] = (INV["sla_hours_to_inspection"] - o["age_hours"]).round(1)
+    if o.empty:
+        o["risk"] = o["reason"] = o["next_action"] = None
+        return o
+    status = o.apply(delay_status, axis=1)
+    o["risk"] = [r for r, _ in status]
+    o["reason"] = [why for _, why in status]
+    o["next_action"] = o["reason"].map(DELAY_ACTIONS)
+    return o
+
+
+def fmt(v):
+    """JSON-friendly values: timestamps as 'YYYY-MM-DD HH:MM', missing as None."""
+    if isinstance(v, pd.Timestamp):
+        return v.strftime("%Y-%m-%d %H:%M")
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return None
+    return v.item() if hasattr(v, "item") else v
+
+
+def records(df: pd.DataFrame, cols: list[str]) -> list[dict]:
+    return [{c: fmt(r[c]) for c in cols} for _, r in df.iterrows()]
+
+
+def process_kpis(d: pd.DataFrame) -> dict:
+    """Process KPIs for a set of orders: volume, open backlog, time to inspection, SLA compliance."""
+    done = d[d["inspected_at"].notna()]
+    tti = hours_between(done["registered_at"], done["inspected_at"])
+    ttl = hours_between(done["registered_at"], done["listed_at"]).dropna()
+    o = open_orders(d)
+    out = {
+        "orders": int(len(d)),
+        "inspected": int(len(done)),
+        "open_not_scheduled": int((d["status"] == "registered").sum()),
+        "open_scheduled": int((d["status"] == "scheduled").sum()),
+        "open_at_risk": int((o["risk"] == "at risk").sum()),
+        "open_sla_breached": int((o["risk"] == "breached").sum()),
+    }
+    if len(done):
+        out.update({
+            "median_hours_to_inspection": round(float(tti.median()), 1),
+            "p90_hours_to_inspection": round(float(tti.quantile(0.9)), 1),
+            "sla_compliance": round(float((tti <= INV["sla_hours_to_inspection"]).mean()), 3),
+            "median_hours_to_listing": round(float(ttl.median()), 1) if len(ttl) else None,
+        })
+    return out
+
+
+@mcp.tool()
+def get_inventory_kpis(region: str | None = None, group_by: str | None = None) -> dict:
+    """Process KPIs for the inventory process BEFORE the auction (registration -> scheduling ->
+    inspection -> listing), optionally for one region and broken down by region, evaluator_id or make.
+
+    Returns orders, inspected, open orders (not scheduled / scheduled), open orders at risk and
+    past the SLA, median and P90 hours from registration to inspection, SLA compliance (share of
+    inspections done within the SLA hours) and median hours to listing. The SLA and the demo date
+    ("today") come from config.toml; state them when answering.
+    """
+    allowed = {"region", "evaluator_id", "make"}
+    if group_by and group_by not in allowed:
+        return {"error": f"group_by must be one of {sorted(allowed)}"}
+    df = load_orders()
+    if err := check_region(df, region):
+        return {"error": err}
+    df = filter_region(df, region)
+    meta = {"as_of": fmt(AS_OF), "sla_hours_to_inspection": INV["sla_hours_to_inspection"]}
+    if group_by:
+        groups = {str(k): process_kpis(g) for k, g in df.groupby(group_by)}
+        key = lambda kv: kv[1].get("sla_compliance", 1.0)
+        return {**meta, "by_" + group_by: dict(sorted(groups.items(), key=key))}
+    return {**meta, **process_kpis(df)}
+
+
+@mcp.tool()
+def get_backlog(region: str | None = None, risk: str | None = None, status: str | None = None,
+                limit: int = 15) -> dict:
+    """Open inspection orders (not yet inspected), oldest first, each with age in hours, hours
+    left until the SLA deadline, risk (ok / at risk / breached), a rule-based reason and a next action.
+
+    Filter by region, risk and status ("registered" = no appointment yet, "scheduled" = appointment
+    booked). Returns `total_matching` (exact count), `by_risk` counts, and at most `limit` orders.
+    Use total_matching for counts.
+    """
+    if limit < 1:
+        return {"error": "limit must be at least 1."}
+    if risk and risk.strip().lower() not in {"ok", "at risk", "breached"}:
+        return {"error": "risk must be one of: ok, at risk, breached."}
+    if status and status.strip().lower() not in OPEN_STATUSES:
+        return {"error": f"status must be one of: {', '.join(OPEN_STATUSES)}."}
+    df = load_orders()
+    if err := check_region(df, region):
+        return {"error": err}
+    o = open_orders(filter_region(df, region))
+    if status:
+        o = o[o["status"] == status.strip().lower()]
+    by_risk = {k: int(v) for k, v in o["risk"].value_counts().items()}
+    if risk:
+        o = o[o["risk"] == risk.strip().lower()]
+    total = int(len(o))
+    o = o.sort_values("age_hours", ascending=False).head(limit)
+    cols = ["order_id", "vehicle_id", "region", "status", "registered_at", "evaluator_id",
+            "planned_inspection_at", "age_hours", "hours_left_to_sla", "risk", "reason", "next_action"]
+    out = {"as_of": fmt(AS_OF), "total_matching": total, "by_risk": by_risk, "shown": int(len(o)),
+           "orders": records(o, cols)}
+    if total == 0:
+        out["message"] = "No open orders match these filters."
+    elif total > len(o):
+        out["note"] = f"List cut off at {len(o)} of {total} orders. total_matching is the exact count."
+    return out
+
+
+@mcp.tool()
+def find_sla_breaches(region: str | None = None) -> dict:
+    """Early warning: open orders that are past the SLA or at risk, grouped by rule-based reason
+    and by region, with the open workload per evaluator in each region. Use this to see where
+    the scheduling bottleneck is and what to do first.
+    """
+    df = load_orders()
+    if err := check_region(df, region):
+        return {"error": err}
+    df = filter_region(df, region)
+    o = open_orders(df)
+    late = o[o["risk"] != "ok"]
+    if late.empty:
+        return {"as_of": fmt(AS_OF), "message": "No open orders are at risk or past the SLA."}
+    by_reason = {}
+    for reason, g in late.groupby("reason"):
+        by_reason[reason] = {
+            "orders": int(len(g)),
+            "breached": int((g["risk"] == "breached").sum()),
+            "at_risk": int((g["risk"] == "at risk").sum()),
+            "oldest_age_hours": float(g["age_hours"].max()),
+            "suggested_action": DELAY_ACTIONS[reason],
+        }
+    evaluators = df.dropna(subset=["evaluator_id"]).groupby("region")["evaluator_id"].nunique()
+    by_region = {}
+    for reg, g in o.groupby("region"):
+        n_late = int((g["risk"] != "ok").sum())
+        by_region[reg] = {
+            "open_orders": int(len(g)),
+            "at_risk_or_breached": n_late,
+            "breached": int((g["risk"] == "breached").sum()),
+            "evaluators": int(evaluators.get(reg, 0)),
+            "open_orders_per_evaluator": round(len(g) / max(int(evaluators.get(reg, 0)), 1), 1),
+        }
+    return {
+        "as_of": fmt(AS_OF),
+        "sla_hours_to_inspection": INV["sla_hours_to_inspection"],
+        "at_risk_hours": INV["at_risk_hours"],
+        "total_at_risk_or_breached": int(len(late)),
+        "by_reason": dict(sorted(by_reason.items(), key=lambda kv: kv[1]["orders"], reverse=True)),
+        "by_region": dict(sorted(by_region.items(), key=lambda kv: kv[1]["at_risk_or_breached"], reverse=True)),
+    }
+
+
+def evaluator_kpis(df: pd.DataFrame, workday_hours: float = INV["workday_hours"]) -> pd.DataFrame:
+    """Per evaluator: inspections, active days, inspections per day, travel share, utilization, open orders.
+
+    Utilization = (inspection + travel minutes) / (active days x workday hours). Travel share =
+    travel minutes / (inspection + travel minutes). Travel counts one way per visit."""
+    done = df[df["inspected_at"].notna()].copy()
+    done["day"] = done["inspected_at"].dt.date
+    g = done.groupby("evaluator_id")
+    k = pd.DataFrame({
+        "region": g["region"].first(),
+        "inspections": g.size(),
+        "active_days": g["day"].nunique(),
+        "avg_inspection_minutes": g["inspection_minutes"].mean().round(1),
+        "avg_travel_minutes": g["travel_minutes"].mean().round(1),
+    })
+    work = g["inspection_minutes"].sum() + g["travel_minutes"].sum()
+    k["inspections_per_active_day"] = (k["inspections"] / k["active_days"]).round(2)
+    k["travel_time_share"] = (g["travel_minutes"].sum() / work).round(3)
+    k["utilization"] = (work / (k["active_days"] * workday_hours * 60)).round(3)
+    open_ = df[df["status"] == "scheduled"].groupby("evaluator_id").size()
+    k["open_scheduled_orders"] = open_.reindex(k.index).fillna(0).astype(int)
+    return k
+
+
+@mcp.tool()
+def get_evaluator_kpis(region: str | None = None) -> dict:
+    """Workload and productivity per evaluator (the people who inspect vehicles on site):
+    inspections, active days, inspections per active day, average inspection and travel minutes,
+    travel time share, utilization and open scheduled orders. Sorted by travel time share,
+    highest first. Also returns open orders without an evaluator per region.
+    """
+    df = load_orders()
+    if err := check_region(df, region):
+        return {"error": err}
+    df = filter_region(df, region)
+    k = evaluator_kpis(df).sort_values("travel_time_share", ascending=False)
+    unassigned = df[df["status"] == "registered"].groupby("region").size()
+    return {
+        "workday_hours": INV["workday_hours"],
+        "evaluators": {eid: {c: fmt(v) for c, v in row.items()} for eid, row in k.iterrows()},
+        "open_orders_without_evaluator_by_region": {str(r): int(n) for r, n in unassigned.items()},
+        "note": "Utilization = (inspection + one-way travel minutes) / (active days x workday hours). Demo volumes are scaled down.",
+    }
+
+
+@mcp.tool()
+def suggest_evaluator(order_id: str) -> dict:
+    """Suggest who should inspect an open order: evaluators of the same region ranked by fewest
+    open scheduled orders, then by shortest average travel. A suggestion for the dispatcher,
+    who decides and books the appointment; this tool changes nothing.
+    """
+    order_id = order_id.strip().upper()
+    df = load_orders()
+    row = df[df["order_id"] == order_id]
+    if row.empty:
+        return {"error": f"Order {order_id} not found."}
+    rec = row.iloc[0]
+    if rec["status"] not in OPEN_STATUSES:
+        return {"error": f"Order {order_id} is already {rec['status']}; nothing to schedule."}
+    k = evaluator_kpis(df)
+    cands = k[k["region"] == rec["region"]].sort_values(["open_scheduled_orders", "avg_travel_minutes"])
+    if cands.empty:
+        return {"error": f"No evaluator works in region {rec['region']}. Consider a neighbouring region."}
+    risk, reason = delay_status(open_orders(row).iloc[0])
+    ranked = [{"evaluator_id": eid, "open_scheduled_orders": int(r["open_scheduled_orders"]),
+               "avg_travel_minutes": float(r["avg_travel_minutes"]),
+               "inspections_per_active_day": float(r["inspections_per_active_day"])}
+              for eid, r in cands.iterrows()]
+    return {
+        "order_id": order_id,
+        "region": rec["region"],
+        "status": rec["status"],
+        "currently_assigned": fmt(rec["evaluator_id"]),
+        "risk": risk,
+        "reason": reason,
+        "suggested_evaluator": ranked[0]["evaluator_id"],
+        "ranking": ranked,
+        "note": "Suggestion only: a dispatcher confirms the appointment with the dealer.",
+    }
+
+
+@mcp.tool()
+def get_vehicle_timeline(vehicle_id: str) -> dict:
+    """The whole path of one vehicle: registration, scheduling, inspection and listing with hours
+    between the steps and SLA status, followed by the auction result if it has been auctioned.
+    """
+    vehicle_id = vehicle_id.strip().upper()
+    df = load_orders()
+    row = df[df["vehicle_id"] == vehicle_id]
+    if row.empty:
+        return {"error": f"Vehicle {vehicle_id} not found."}
+    rec = row.iloc[0]
+    steps = [{"step": step, "at": fmt(rec[col])} for step, col in
+             [("registered", "registered_at"), ("scheduled", "scheduled_at"),
+              ("planned inspection", "planned_inspection_at"), ("inspected", "inspected_at"),
+              ("listed", "listed_at")]
+             if pd.notna(rec[col]) and not (col == "planned_inspection_at" and pd.notna(rec["inspected_at"]))]
+    out = {"vehicle_id": vehicle_id, "order_id": rec["order_id"], "region": rec["region"],
+           "status": rec["status"], "evaluator_id": fmt(rec["evaluator_id"]), "steps": steps}
+    if pd.notna(rec["inspected_at"]):
+        tti = (rec["inspected_at"] - rec["registered_at"]).total_seconds() / 3600
+        out["hours_to_inspection"] = round(tti, 1)
+        out["within_sla"] = bool(tti <= INV["sla_hours_to_inspection"])
+        out["hours_inspection_to_listing"] = round((rec["listed_at"] - rec["inspected_at"]).total_seconds() / 3600, 1)
+    else:
+        out["risk"], out["reason"] = delay_status(open_orders(row).iloc[0])
+        out["next_action"] = DELAY_ACTIONS.get(out["reason"])
+    auctions = load()
+    a = auctions[auctions["vehicle_id"] == vehicle_id]
+    if not a.empty:
+        a = a.iloc[0]
+        out["auction"] = {"sold": bool(a["sold"]), "auction_rounds": int(a["auction_rounds"]),
+                          "days_in_inventory": int(a["days_in_inventory"]),
+                          "reserve_price_eur": int(a["reserve_price_eur"]), "highest_bid_eur": int(a["highest_bid_eur"])}
+    return out
+
+
 @mcp.resource("auction://data-dictionary")
 def data_dictionary() -> str:
-    """Explains every column of the auction dataset."""
+    """Explains every column of the inspection-order and auction datasets, and every rule."""
     return (Path(__file__).parent / "DATA_DICTIONARY.md").read_text(encoding="utf-8")
 
 
