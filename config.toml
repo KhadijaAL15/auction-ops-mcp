@@ -39,3 +39,16 @@ sla_hours_to_inspection = 48
 at_risk_hours = 36
 # Working hours per evaluator per day, for utilization.
 workday_hours = 8
+
+# Quality checks after the inspection and listing readiness (find_quality_issues, get_listing_readiness, check_intake).
+[quality]
+# A condition report needs at least this many photos.
+min_report_photos = 30
+# Mileage is implausible above this many km per year of age...
+max_km_per_year = 40000
+# ...or below this many km per year (for vehicles at least 2 years old).
+min_km_per_year = 1000
+# The dealer should upload at least this many photos at registration.
+min_dealer_photos = 4
+# An inspected vehicle should be listed within this many hours.
+listing_target_hours = 24
