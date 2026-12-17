@@ -285,12 +285,16 @@ def get_vehicle(vehicle_id: str) -> dict:
 ORDERS_PATH = Path(__file__).parent / "data" / "inspection_orders.csv"
 INV = CONFIG["inventory"]
 AS_OF = pd.Timestamp(INV["as_of"])
-TIME_COLS = ["registered_at", "scheduled_at", "planned_inspection_at", "inspected_at", "listed_at"]
+TIME_COLS = ["registered_at", "scheduled_at", "planned_inspection_at", "visit_logged_at", "inspected_at", "listed_at"]
+Q = CONFIG["quality"]
+PIPELINE_STATUSES = ("inspected", "rework", "ready")
 OPEN_STATUSES = ("registered", "scheduled")
 
 DELAY_ACTIONS = {
     "Not scheduled yet": "Assign an evaluator and book an appointment today (see suggest_evaluator).",
-    "Appointment missed": "Appointment time has passed without an inspection: call the dealer and rebook, or reassign.",
+    "Visit logged, report missing": "The evaluator was on site but the report is not uploaded: ask them to finish it. No rebooking needed.",
+    "Dealer cancelled": "The dealer cancelled the appointment: rebook with the dealer, first free slot.",
+    "No visit logged": "Appointment passed with no visit and no cancellation (possible no-show): call evaluator and dealer, then rebook or reassign.",
     "Appointment after SLA": "The booked appointment is later than the SLA allows: move it up or reassign to an evaluator with capacity.",
     "Waiting for appointment": "Appointment is within the SLA but the order is already old: confirm the appointment with the dealer.",
 }
@@ -298,7 +302,11 @@ DELAY_ACTIONS = {
 
 def load_orders() -> pd.DataFrame:
     """Read the inspection orders fresh on every call."""
-    return pd.read_csv(ORDERS_PATH, parse_dates=TIME_COLS)
+    df = pd.read_csv(ORDERS_PATH, parse_dates=TIME_COLS)
+    for col in ("vin_check_ok", "qa_first_pass"):
+        if col in df:
+            df[col] = df[col].map({True: True, False: False, "True": True, "False": False}).astype("boolean")
+    return df
 
 
 def hours_between(start: pd.Series, end) -> pd.Series:
@@ -337,7 +345,13 @@ def delay_status(row: pd.Series, inv: dict = INV, as_of: pd.Timestamp = AS_OF) -
     if row["status"] == "registered":
         reason = "Not scheduled yet"
     elif pd.notna(planned) and planned < as_of:
-        reason = "Appointment missed"
+        # The visit log and cancellations tell a finished-but-not-uploaded inspection from a no-show.
+        if pd.notna(row.get("visit_logged_at")):
+            reason = "Visit logged, report missing"
+        elif bool(row.get("dealer_cancelled", False)):
+            reason = "Dealer cancelled"
+        else:
+            reason = "No visit logged"
     elif late_plan:
         reason = "Appointment after SLA"
     else:
@@ -387,6 +401,16 @@ def process_kpis(d: pd.DataFrame) -> dict:
         "open_at_risk": int((o["risk"] == "at risk").sum()),
         "open_sla_breached": int((o["risk"] == "breached").sum()),
     }
+    qa = d["qa_first_pass"].dropna() if "qa_first_pass" in d else pd.Series(dtype=bool)
+    out.update({
+        "in_qa": int((d["status"] == "inspected").sum()),
+        "in_rework": int((d["status"] == "rework").sum()),
+        "ready_to_list": int((d["status"] == "ready").sum()),
+        "listed": int((d["status"] == "listed").sum()),
+    })
+    if len(qa):
+        out["first_pass_quality"] = round(float(qa.astype(bool).mean()), 3)
+        out["rework_rate"] = round(1 - out["first_pass_quality"], 3)
     if len(done):
         out.update({
             "median_hours_to_inspection": round(float(tti.median()), 1),
@@ -403,8 +427,9 @@ def get_inventory_kpis(region: str | None = None, group_by: str | None = None) -
     inspection -> listing), optionally for one region and broken down by region, evaluator_id or make.
 
     Returns orders, inspected, open orders (not scheduled / scheduled), open orders at risk and
-    past the SLA, median and P90 hours from registration to inspection, SLA compliance (share of
-    inspections done within the SLA hours) and median hours to listing. The SLA and the demo date
+    past the SLA, orders after the inspection (in QA, in rework, ready to list, listed), first pass
+    quality and rework rate, median and P90 hours from registration to inspection, SLA compliance
+    (share of inspections done within the SLA hours) and median hours to listing. The SLA and the demo date
     ("today") come from config.toml; state them when answering.
     """
     allowed = {"region", "evaluator_id", "make"}
@@ -585,10 +610,194 @@ def suggest_evaluator(order_id: str) -> dict:
     }
 
 
+# --- Phase 2: intake, quality after the inspection, listing readiness ---------------
+
+INTAKE_ACTIONS = {
+    "Registration document missing": "Ask the dealer to upload the registration document (Fahrzeugschein).",
+    "VIN not decoded": "Check the VIN for typos and decode it again before the appointment.",
+    "Too few dealer photos": "Ask the dealer for more photos so the evaluator can prepare.",
+    "Mileage missing": "Ask the dealer for the current mileage.",
+}
+
+QUALITY_ACTIONS = {
+    "Photos incomplete": "Evaluator adds the missing photos before listing.",
+    "Mileage implausible": "Check the mileage against the odometer photo and correct it.",
+    "VIN / mileage check failed": "Compare VIN and mileage with the diagnosis read-out; correct or escalate.",
+}
+
+
+def intake_gaps(row: pd.Series, q: dict = Q) -> list[str]:
+    """What is missing from the dealer's registration (rules, thresholds from config.toml [quality])."""
+    gaps = []
+    if not bool(row["registration_doc"]):
+        gaps.append("Registration document missing")
+    if not bool(row["vin_decoded"]):
+        gaps.append("VIN not decoded")
+    if row["dealer_photos"] < q["min_dealer_photos"]:
+        gaps.append("Too few dealer photos")
+    if pd.isna(row["mileage_km"]):
+        gaps.append("Mileage missing")
+    return gaps
+
+
+def quality_issues(row: pd.Series, q: dict = Q) -> list[str]:
+    """Rule-based problems in a finished condition report (thresholds from config.toml [quality])."""
+    issues = []
+    if pd.notna(row["report_photos"]) and row["report_photos"] < q["min_report_photos"]:
+        issues.append("Photos incomplete")
+    if pd.notna(row["mileage_km"]) and row["age_years"] > 0:
+        per_year = row["mileage_km"] / row["age_years"]
+        if per_year > q["max_km_per_year"] or (row["age_years"] >= 2 and per_year < q["min_km_per_year"]):
+            issues.append("Mileage implausible")
+    if pd.notna(row["vin_check_ok"]) and not bool(row["vin_check_ok"]):
+        issues.append("VIN / mileage check failed")
+    return issues
+
+
+@mcp.tool()
+def check_intake(region: str | None = None, limit: int = 15) -> dict:
+    """Data completeness at registration: open orders (not yet inspected) whose dealer data is
+    incomplete (registration document, VIN decoding, dealer photos, mileage), oldest first, with
+    what is missing and what to ask the dealer. Returns `data_completeness` (share of open orders
+    with complete data), counts per missing item and `total_incomplete` (exact count).
+    """
+    if limit < 1:
+        return {"error": "limit must be at least 1."}
+    df = load_orders()
+    if err := check_region(df, region):
+        return {"error": err}
+    o = open_orders(filter_region(df, region))
+    if o.empty:
+        return {"message": "No open orders for these filters."}
+    o["missing"] = o.apply(intake_gaps, axis=1)
+    bad = o[o["missing"].str.len() > 0].sort_values("age_hours", ascending=False)
+    counts = bad["missing"].explode().value_counts()
+    rows = [{"order_id": r["order_id"], "region": r["region"], "status": r["status"],
+             "age_hours": float(r["age_hours"]), "planned_inspection_at": fmt(r["planned_inspection_at"]),
+             "missing": r["missing"], "ask_dealer": [INTAKE_ACTIONS[g] for g in r["missing"]]}
+            for _, r in bad.head(limit).iterrows()]
+    return {
+        "open_orders": int(len(o)),
+        "total_incomplete": int(len(bad)),
+        "data_completeness": round(1 - len(bad) / len(o), 3),
+        "by_missing_item": {k: int(v) for k, v in counts.items()},
+        "incomplete_with_appointment": int((bad["status"] == "scheduled").sum()),
+        "orders": rows,
+    }
+
+
+@mcp.tool()
+def find_quality_issues(region: str | None = None, evaluator_id: str | None = None) -> dict:
+    """Quality of condition reports after the inspection. Returns first pass quality and rework
+    rate (QA results), rework reasons, rework rate per evaluator (highest first), and rule-based
+    report issues (too few photos, implausible mileage, failed VIN / mileage check), split into
+    issues still fixable before listing and issues that slipped through to the auction, with the
+    auction sales rate of listed vehicles with and without an issue.
+    """
+    df = load_orders()
+    if err := check_region(df, region):
+        return {"error": err}
+    df = filter_region(df, region)
+    if evaluator_id and evaluator_id.strip():
+        known = sorted(df["evaluator_id"].dropna().unique())
+        eid = evaluator_id.strip().lower()
+        if eid not in {k.lower() for k in known}:
+            return {"error": f"Unknown evaluator '{evaluator_id}'. Known values: {', '.join(known)}."}
+        df = df[df["evaluator_id"].str.lower() == eid]
+    rep = df[df["inspected_at"].notna()].copy()
+    if rep.empty:
+        return {"message": "No inspected vehicles for these filters."}
+    rep["issues"] = rep.apply(quality_issues, axis=1)
+    qa = rep[rep["qa_first_pass"].notna()]
+    fpq = float(qa["qa_first_pass"].astype(bool).mean()) if len(qa) else None
+    by_eval = (qa.assign(rework=~qa["qa_first_pass"].astype(bool)).groupby("evaluator_id")
+                 .agg(reports=("rework", "size"), rework_rate=("rework", "mean"))
+                 .sort_values("rework_rate", ascending=False))
+    issues = rep[["status", "vehicle_id", "issues"]].explode("issues").dropna(subset=["issues"])
+    out_issues = {}
+    for issue, g in issues.groupby("issues"):
+        out_issues[issue] = {
+            "fixable_before_listing": int(g["status"].isin(PIPELINE_STATUSES).sum()),
+            "slipped_through_to_auction": int((g["status"] == "listed").sum()),
+            "suggested_action": QUALITY_ACTIONS[issue],
+        }
+    out = {
+        "reports": int(len(rep)),
+        "first_pass_quality": round(fpq, 3) if fpq is not None else None,
+        "rework_rate": round(1 - fpq, 3) if fpq is not None else None,
+        "rework_reasons": {k: int(v) for k, v in qa["rework_reason"].dropna().value_counts().items()},
+        "rework_rate_by_evaluator": {e: {"reports": int(r["reports"]), "rework_rate": round(float(r["rework_rate"]), 3)}
+                                     for e, r in by_eval.iterrows()},
+        "report_issues": dict(sorted(out_issues.items(), key=lambda kv: kv[1]["slipped_through_to_auction"], reverse=True)),
+    }
+    listed = rep[rep["status"] == "listed"]
+    if len(listed):
+        a = load().set_index("vehicle_id")["sold"]
+        sold = listed["vehicle_id"].map(a)
+        has = listed["issues"].str.len() > 0
+        if has.any() and (~has).any():
+            out["auction_sales_rate"] = {"with_report_issue": round(float(sold[has].mean()), 3),
+                                         "without_report_issue": round(float(sold[~has].mean()), 3)}
+    return out
+
+
+def readiness(row: pd.Series, q: dict = Q, as_of: pd.Timestamp = AS_OF) -> tuple[str, str]:
+    """Rule-based blocker for an inspected vehicle that is not listed yet, and the next action."""
+    issues = quality_issues(row, q)
+    if row["status"] == "rework":
+        return ("Rework at evaluator", f"Evaluator fixes: {row['rework_reason']}.")
+    if row["status"] == "inspected":
+        if issues:
+            return ("In QA, issue found", "QA will likely send it back: " + "; ".join(QUALITY_ACTIONS[i] for i in issues))
+        return ("Waiting for QA", "QA checks the report.")
+    if issues:
+        return ("Ready, but issue found", "Fix before listing: " + "; ".join(QUALITY_ACTIONS[i] for i in issues))
+    return ("Ready to list", "Release price and publish the listing.")
+
+
+@mcp.tool()
+def get_listing_readiness(region: str | None = None, limit: int = 15) -> dict:
+    """Inspected vehicles that are not listed yet: waiting for QA, in rework, or ready. Each with
+    hours since the inspection, a rule-based blocker, report issues and a next action; vehicles
+    past the listing target (hours from config.toml) are flagged. Longest waiting first.
+    Returns counts per blocker and `total` (exact count).
+    """
+    if limit < 1:
+        return {"error": "limit must be at least 1."}
+    df = load_orders()
+    if err := check_region(df, region):
+        return {"error": err}
+    p = filter_region(df, region)
+    p = p[p["status"].isin(PIPELINE_STATUSES)].copy()
+    if p.empty:
+        return {"message": "No inspected vehicles are waiting to be listed for these filters."}
+    p["hours_since_inspection"] = hours_between(p["inspected_at"], AS_OF).round(1)
+    p["over_target"] = p["hours_since_inspection"] > Q["listing_target_hours"]
+    p["issues"] = p.apply(quality_issues, axis=1)
+    b = p.apply(readiness, axis=1)
+    p["blocker"] = [x for x, _ in b]
+    p["next_action"] = [y for _, y in b]
+    p = p.sort_values("hours_since_inspection", ascending=False)
+    by_blocker = {k: {"vehicles": int(len(g)), "over_target": int(g["over_target"].sum())}
+                  for k, g in p.groupby("blocker")}
+    cols = ["order_id", "vehicle_id", "region", "evaluator_id", "status", "hours_since_inspection",
+            "over_target", "blocker", "issues", "next_action"]
+    return {
+        "as_of": fmt(AS_OF),
+        "listing_target_hours": Q["listing_target_hours"],
+        "total": int(len(p)),
+        "over_target": int(p["over_target"].sum()),
+        "by_blocker": dict(sorted(by_blocker.items(), key=lambda kv: kv[1]["vehicles"], reverse=True)),
+        "shown": min(limit, len(p)),
+        "vehicles": [{c: (r[c] if c == "issues" else fmt(r[c])) for c in cols} for _, r in p.head(limit).iterrows()],
+    }
+
+
 @mcp.tool()
 def get_vehicle_timeline(vehicle_id: str) -> dict:
-    """The whole path of one vehicle: registration, scheduling, inspection and listing with hours
-    between the steps and SLA status, followed by the auction result if it has been auctioned.
+    """The whole path of one vehicle: registration, scheduling, visit, inspection, QA and listing,
+    with hours between the steps, SLA status, missing intake data, report issues and blockers,
+    followed by the auction result if it has been auctioned.
     """
     vehicle_id = vehicle_id.strip().upper()
     df = load_orders()
@@ -598,7 +807,8 @@ def get_vehicle_timeline(vehicle_id: str) -> dict:
     rec = row.iloc[0]
     steps = [{"step": step, "at": fmt(rec[col])} for step, col in
              [("registered", "registered_at"), ("scheduled", "scheduled_at"),
-              ("planned inspection", "planned_inspection_at"), ("inspected", "inspected_at"),
+              ("planned inspection", "planned_inspection_at"), ("visit logged", "visit_logged_at"),
+              ("inspected", "inspected_at"),
               ("listed", "listed_at")]
              if pd.notna(rec[col]) and not (col == "planned_inspection_at" and pd.notna(rec["inspected_at"]))]
     out = {"vehicle_id": vehicle_id, "order_id": rec["order_id"], "region": rec["region"],
@@ -607,10 +817,19 @@ def get_vehicle_timeline(vehicle_id: str) -> dict:
         tti = (rec["inspected_at"] - rec["registered_at"]).total_seconds() / 3600
         out["hours_to_inspection"] = round(tti, 1)
         out["within_sla"] = bool(tti <= INV["sla_hours_to_inspection"])
-        out["hours_inspection_to_listing"] = round((rec["listed_at"] - rec["inspected_at"]).total_seconds() / 3600, 1)
+        if pd.notna(rec["listed_at"]):
+            out["hours_inspection_to_listing"] = round((rec["listed_at"] - rec["inspected_at"]).total_seconds() / 3600, 1)
+        else:
+            out["blocker"], out["next_action"] = readiness(rec)
+        out["report_issues"] = quality_issues(rec)
+        if pd.notna(rec["qa_first_pass"]):
+            out["qa_first_pass"] = bool(rec["qa_first_pass"])
+            if pd.notna(rec["rework_reason"]):
+                out["rework_reason"] = rec["rework_reason"]
     else:
         out["risk"], out["reason"] = delay_status(open_orders(row).iloc[0])
         out["next_action"] = DELAY_ACTIONS.get(out["reason"])
+        out["intake_missing"] = intake_gaps(rec)
     auctions = load()
     a = auctions[auctions["vehicle_id"] == vehicle_id]
     if not a.empty:

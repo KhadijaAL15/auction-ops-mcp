@@ -1,7 +1,7 @@
 """Tests for the Auction Ops MCP server. Run: uv run test_server.py
 
-1. Unit tests for the unsold-reason rules, the euro-potential estimate, the SLA / delay rules and
-   the evaluator KPIs (small hand-made data), plus checks on the demo data.
+1. Unit tests for the unsold-reason rules, the euro-potential estimate, the SLA / delay rules,
+   the intake and report-quality rules and the evaluator KPIs (small hand-made data), plus checks on the demo data.
 2. End-to-end: start the server over stdio like Claude Desktop does and call every tool.
 
 Exits with an error (non-zero) if any check fails, so GitHub Actions marks the run as failed.
@@ -199,11 +199,13 @@ INV = {"sla_hours_to_inspection": 48, "at_risk_hours": 36}
 NOW = pd.Timestamp("2026-12-12 18:00")
 
 
-def order(age_h, status="scheduled", planned_in_h=None):
+def order(age_h, status="scheduled", planned_in_h=None, visited=False, cancelled=False):
     """An open order registered age_h hours before NOW; planned_in_h = appointment relative to NOW."""
     planned = NOW + pd.Timedelta(hours=planned_in_h) if planned_in_h is not None else pd.NaT
     return pd.Series({"registered_at": NOW - pd.Timedelta(hours=age_h), "status": status,
-                      "planned_inspection_at": planned})
+                      "planned_inspection_at": planned,
+                      "visit_logged_at": planned + pd.Timedelta(minutes=5) if visited else pd.NaT,
+                      "dealer_cancelled": cancelled})
 
 
 def test_delay_rules():
@@ -211,11 +213,15 @@ def test_delay_rules():
     assert d(10, planned_in_h=5) == ("ok", None)
     assert d(10, status="registered") == ("ok", None)                         # young, no appointment yet
     assert d(36, status="registered") == ("at risk", "Not scheduled yet")      # exactly at the warning age
-    assert d(48, planned_in_h=-1) == ("at risk", "Appointment missed")         # exactly 48 h is still in SLA
+    assert d(48, planned_in_h=-1) == ("at risk", "No visit logged")            # exactly 48 h is still in SLA
     assert d(49, status="registered") == ("breached", "Not scheduled yet")
     assert d(10, planned_in_h=40) == ("at risk", "Appointment after SLA")      # deadline in 38 h, booked in 40 h
     assert d(40, planned_in_h=2) == ("at risk", "Waiting for appointment")
-    assert d(60, planned_in_h=-3) == ("breached", "Appointment missed")
+    assert d(60, planned_in_h=-3) == ("breached", "No visit logged")
+    # a past appointment: the visit log and cancellations separate a missing report from a no-show
+    assert d(60, planned_in_h=-3, visited=True) == ("breached", "Visit logged, report missing")
+    assert d(60, planned_in_h=-3, cancelled=True) == ("breached", "Dealer cancelled")
+    assert d(60, planned_in_h=-3, visited=True, cancelled=True)[1] == "Visit logged, report missing"
     # thresholds come from config, not code
     assert server.delay_status(order(30, status="registered"), inv={**INV, "at_risk_hours": 24}, as_of=NOW)[0] == "at risk"
 
@@ -232,8 +238,21 @@ def test_orders_match_auctions():
     assert (done["registered_at"] <= done["scheduled_at"]).all()
     assert (done["inspected_at"] < done["listed_at"]).all()
     assert done["listed_at"].dt.date.astype(str).eq(done["listed_date"]).all()
+    assert set(o["status"]) == {"registered", "scheduled", "inspected", "rework", "ready", "listed"}
+    after = o[o["inspected_at"].notna()]
+    assert (after["registered_at"] <= after["scheduled_at"]).all() and (after["scheduled_at"] <= after["inspected_at"]).all()
+    assert (after["visit_logged_at"] < after["inspected_at"]).all() and (after["inspected_at"] <= server.AS_OF).all()
+    assert after["inspected_at"].dt.hour.between(8, 16).all(), "inspections happen in working hours"
+    pipe = o[o["status"].isin(server.PIPELINE_STATUSES)]
+    assert pipe["listed_at"].isna().all()
+    assert (pipe["status"] == "rework").eq(pipe["rework_reason"].notna()).all()
+    assert pipe.loc[pipe["status"] == "inspected", "qa_first_pass"].isna().all()
     open_ = o[o["status"].isin(server.OPEN_STATUSES)]
     assert open_["inspected_at"].isna().all() and (open_["registered_at"] <= server.AS_OF).all()
+    assert open_["report_photos"].isna().all() and open_["qa_first_pass"].isna().all()
+    # a visit or cancellation is only logged for appointments that have passed
+    logged = open_[open_["visit_logged_at"].notna() | open_["dealer_cancelled"]]
+    assert (logged["planned_inspection_at"] < server.AS_OF).all()
     assert open_.loc[open_["status"] == "registered", "evaluator_id"].isna().all()
     assert open_.loc[open_["status"] == "scheduled", "evaluator_id"].notna().all()
 
@@ -259,6 +278,8 @@ def test_inventory_tools():
     o = server.load_orders()
     assert k["orders"] == len(o)
     assert k["inspected"] + k["open_not_scheduled"] + k["open_scheduled"] == k["orders"]
+    assert k["in_qa"] + k["in_rework"] + k["ready_to_list"] + k["listed"] == k["inspected"]
+    assert abs(k["first_pass_quality"] + k["rework_rate"] - 1) < 1e-9
     assert 0 < k["sla_compliance"] < 1
     by = server.get_inventory_kpis(group_by="region")["by_region"]
     assert sum(v["orders"] for v in by.values()) == len(o)
@@ -289,7 +310,7 @@ def test_inventory_tools():
     assert sug["ranking"][0]["open_scheduled_orders"] == min(r["open_scheduled_orders"] for r in sug["ranking"])
 
     t = server.get_vehicle_timeline(" v100001")
-    assert [s["step"] for s in t["steps"]] == ["registered", "scheduled", "inspected", "listed"]
+    assert [s["step"] for s in t["steps"]] == ["registered", "scheduled", "visit logged", "inspected", "listed"]
     assert "auction" in t and isinstance(t["within_sla"], bool)
     t = server.get_vehicle_timeline(first["vehicle_id"])
     assert "auction" not in t and t["risk"] == "breached" and t["next_action"]
@@ -306,6 +327,78 @@ def test_inventory_edge_cases():
     assert "not found" in server.suggest_evaluator("O999999")["error"]
     assert "already listed" in server.suggest_evaluator("O200000")["error"]
     assert "not found" in server.get_vehicle_timeline("V999999")["error"]
+    for tool in (server.check_intake, server.find_quality_issues, server.get_listing_readiness):
+        assert "Unknown region 'Mars'" in tool(region="Mars")["error"], tool.__name__
+    assert "at least 1" in server.check_intake(limit=0)["error"]
+    assert "at least 1" in server.get_listing_readiness(limit=0)["error"]
+    assert "Unknown evaluator" in server.find_quality_issues(evaluator_id="EV-XX-9")["error"]
+
+
+QC = {"min_report_photos": 30, "max_km_per_year": 40000, "min_km_per_year": 1000, "min_dealer_photos": 4}
+
+
+def report(photos=35, km=50_000, age=3, vin_ok=True, status="ready", rework_reason=None):
+    return pd.Series({"report_photos": photos, "mileage_km": km, "age_years": age, "vin_check_ok": vin_ok,
+                      "status": status, "rework_reason": rework_reason})
+
+
+def test_quality_rules():
+    q = lambda **kw: server.quality_issues(report(**kw), q=QC)
+    assert q() == []
+    assert q(photos=30) == [] and q(photos=29) == ["Photos incomplete"]          # 30 is enough
+    assert q(km=120_000, age=3) == [] and q(km=120_300, age=3) == ["Mileage implausible"]
+    assert q(km=2_000, age=2) == [] and q(km=1_900, age=2) == ["Mileage implausible"]  # under 1,000 km/year
+    assert q(km=500, age=1) == []                                                # rule needs age >= 2
+    assert q(vin_ok=False) == ["VIN / mileage check failed"]
+    assert q(photos=10, vin_ok=False) == ["Photos incomplete", "VIN / mileage check failed"]
+    assert q(km=float("nan"), photos=float("nan"), vin_ok=pd.NA) == []           # unknown is not an issue
+    # readiness blocker
+    r = lambda **kw: server.readiness(report(**kw), q=QC)[0]
+    assert r() == "Ready to list"
+    assert r(photos=10) == "Ready, but issue found"
+    assert r(status="inspected") == "Waiting for QA"
+    assert r(status="inspected", vin_ok=False) == "In QA, issue found"
+    assert r(status="rework", rework_reason="Equipment wrong") == "Rework at evaluator"
+
+
+def test_intake_rules():
+    row = lambda **kw: pd.Series({"registration_doc": True, "vin_decoded": True, "dealer_photos": 6,
+                                  "mileage_km": 40_000, **kw})
+    g = lambda **kw: server.intake_gaps(row(**kw), q=QC)
+    assert g() == [] and g(dealer_photos=4) == []
+    assert g(dealer_photos=3) == ["Too few dealer photos"]
+    assert g(registration_doc=False, vin_decoded=False, mileage_km=float("nan")) == [
+        "Registration document missing", "VIN not decoded", "Mileage missing"]
+
+
+def test_quality_tools():
+    k = server.get_inventory_kpis()
+    c = server.check_intake(limit=3)
+    assert c["open_orders"] == k["open_not_scheduled"] + k["open_scheduled"]
+    assert c["data_completeness"] == round(1 - c["total_incomplete"] / c["open_orders"], 3)
+    assert len(c["orders"]) == 3 and all(len(o["missing"]) == len(o["ask_dealer"]) > 0 for o in c["orders"])
+    json.dumps(c)
+
+    f = server.find_quality_issues()
+    assert f["reports"] == k["inspected"] and f["rework_rate"] == k["rework_rate"]
+    assert list(f["rework_rate_by_evaluator"])[0] == "EV-DE-South-2"            # the pattern in the demo data
+    qa = server.load_orders()["qa_first_pass"].dropna().astype(bool)
+    assert sum(f["rework_reasons"].values()) == int((~qa).sum())
+    sr = f["auction_sales_rate"]
+    assert sr["with_report_issue"] < sr["without_report_issue"]
+    one = server.find_quality_issues(evaluator_id=" ev-de-south-2 ")
+    assert one["rework_rate_by_evaluator"].keys() == {"EV-DE-South-2"}
+    json.dumps(f)
+
+    r = server.get_listing_readiness(limit=1000)
+    assert r["total"] == k["in_qa"] + k["in_rework"] + k["ready_to_list"] == r["shown"]
+    assert sum(v["vehicles"] for v in r["by_blocker"].values()) == r["total"]
+    hs = [v["hours_since_inspection"] for v in r["vehicles"]]
+    assert hs == sorted(hs, reverse=True)
+    assert all(v["over_target"] == (v["hours_since_inspection"] > 24) for v in r["vehicles"])
+    json.dumps(r)
+    t = server.get_vehicle_timeline(r["vehicles"][0]["vehicle_id"])
+    assert t["blocker"] and "auction" not in t and "listed" not in [s["step"] for s in t["steps"]]
 
 
 async def test_end_to_end():
@@ -318,7 +411,8 @@ async def test_end_to_end():
             assert tools == {"get_auction_kpis", "find_unsold_vehicles", "analyze_unsold_reasons",
                              "get_vehicle", "estimate_remedy_potential",
                              "get_inventory_kpis", "get_backlog", "find_sla_breaches",
-                             "get_evaluator_kpis", "suggest_evaluator", "get_vehicle_timeline"}
+                             "get_evaluator_kpis", "suggest_evaluator", "get_vehicle_timeline",
+                             "check_intake", "find_quality_issues", "get_listing_readiness"}
             for name, args in [("get_auction_kpis", {}),
                                ("get_auction_kpis", {"group_by": "make"}),
                                ("analyze_unsold_reasons", {}),
@@ -332,7 +426,10 @@ async def test_end_to_end():
                                ("find_sla_breaches", {}),
                                ("get_evaluator_kpis", {"region": "DE-West"}),
                                ("suggest_evaluator", {"order_id": "O202051"}),
-                               ("get_vehicle_timeline", {"vehicle_id": "V100007"})]:
+                               ("get_vehicle_timeline", {"vehicle_id": "V100007"}),
+                               ("check_intake", {"limit": 3}),
+                               ("find_quality_issues", {}),
+                               ("get_listing_readiness", {"limit": 3})]:
                 res = await s.call_tool(name, args)
                 assert not res.is_error, f"{name} returned an error: {res.content}"
                 text = res.content[0].text
