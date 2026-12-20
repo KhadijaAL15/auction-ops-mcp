@@ -221,13 +221,72 @@ def compare_evaluator_sales(make: str | None = None, country: str | None = None,
     }
 
 
+def guarantee_kpis(g: pd.DataFrame) -> dict:
+    ratio = g["highest_bid_eur"] / g["guarantee_price_eur"]
+    short = (g["guarantee_price_eur"] - g["highest_bid_eur"]).clip(lower=0)
+    return {
+        "vehicles_with_guarantee": int(len(g)),
+        "avg_bid_to_guarantee": round(float(ratio.mean()), 3),
+        "share_bid_reached_guarantee": round(float((ratio >= 1).mean()), 3),
+        "total_shortfall_eur": int(short.sum()),
+        "avg_shortfall_when_short_eur": int(round(float(short[short > 0].mean()))) if (short > 0).any() else 0,
+    }
+
+
+@mcp.tool()
+def get_guarantee_performance(make: str | None = None, country: str | None = None, fuel: str | None = None,
+                              group_by: str | None = None, limit: int = 5) -> dict:
+    """Guarantee price vs. highest bid (pricing and release step, before the auction).
+
+    For some vehicles the pricing model promises the seller a guarantee price before the auction;
+    if the highest bid stays below it, the platform covers the difference (shortfall). Returns,
+    for vehicles with a guarantee: count and share of all vehicles, average bid-to-guarantee ratio,
+    share where the bid reached the guarantee, total shortfall in EUR and average shortfall when
+    short, plus the `limit` vehicles with the largest shortfall. Optionally broken down by one column
+    (make, seller_country, fuel, condition_grade, evaluator_id, region), sorted by total shortfall,
+    largest first: shows where the pricing model is too optimistic. Demo data; the guarantee rule is
+    an assumption.
+    """
+    allowed = {"make", "seller_country", "fuel", "condition_grade", "evaluator_id", "region"}
+    if group_by and group_by not in allowed:
+        return {"error": f"group_by must be one of {sorted(allowed)}"}
+    if limit < 1:
+        return {"error": "limit must be at least 1."}
+    df = load()
+    if err := check_filters(df, make, country, fuel):
+        return {"error": err}
+    df = filter_df(df, make, country, fuel)
+    if group_by in ("evaluator_id", "region"):
+        df = with_inspection(df)
+    g = df.dropna(subset=["guarantee_price_eur"]).copy()
+    if g.empty:
+        return {"message": "No vehicles with a guarantee price match these filters."}
+    g["guarantee_price_eur"] = g["guarantee_price_eur"].astype(int)
+    out = {"vehicles": int(len(df)), "share_with_guarantee": round(len(g) / len(df), 3), **guarantee_kpis(g)}
+    if group_by:
+        groups = {str(k): guarantee_kpis(x) for k, x in g.groupby(group_by)}
+        out["by_" + group_by] = dict(sorted(groups.items(), key=lambda kv: kv[1]["total_shortfall_eur"], reverse=True))
+    g["shortfall_eur"] = (g["guarantee_price_eur"] - g["highest_bid_eur"]).clip(lower=0)
+    top = g[g["shortfall_eur"] > 0].sort_values("shortfall_eur", ascending=False).head(limit)
+    cols = ["vehicle_id", "make", "condition_grade", "guarantee_price_eur", "highest_bid_eur", "shortfall_eur", "sold"]
+    out["largest_shortfalls"] = [{c: fmt(r[c]) for c in cols} for _, r in top.iterrows()]
+    out["note"] = "shortfall = guarantee price - highest bid, when the bid is lower. Demo data; guarantee rule is an assumption."
+    return out
+
+
 @mcp.tool()
 def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, make: str | None = None,
                          country: str | None = None, fuel: str | None = None,
-                         include_sold: bool = False, limit: int = 15) -> dict:
+                         include_sold: bool = False, limit: int = 15,
+                         evaluator_id: str | None = None, condition_grade: int | None = None) -> dict:
     """Vehicles that went through at least `min_rounds` (and at most `max_rounds`) auction
     rounds, sorted by days in inventory (longest first). Rounds filters are inclusive:
     "more than 3 rounds" = min_rounds=4.
+
+    Each vehicle shows the evaluator who inspected it (evaluator_id, from the inspection
+    orders). Filter by evaluator_id and/or condition_grade (1 = very good ... 5 = poor), e.g.
+    "unsold grade-4 cars inspected by EV-DE-South-2" = evaluator_id="EV-DE-South-2",
+    condition_grade=4, min_rounds=1.
 
     By default only unsold vehicles; set include_sold=True to list sold ones too.
     Each unsold vehicle comes with the gap between highest bid and reserve, a likely
@@ -242,7 +301,14 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
     df = load()
     if err := check_filters(df, make, country, fuel, min_rounds, max_rounds):
         return {"error": err}
+    df = with_inspection(df)
+    if err := check_auction_extras(df, evaluator_id, condition_grade):
+        return {"error": err}
     df = filter_df(df, make, country, fuel, min_rounds, max_rounds)
+    if evaluator_id and evaluator_id.strip():
+        df = df[df["evaluator_id"].str.lower() == evaluator_id.strip().lower()]
+    if condition_grade is not None:
+        df = df[df["condition_grade"] == condition_grade]
     if not include_sold:
         df = df[~df["sold"]]
     df = df.copy()
@@ -256,8 +322,8 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
         df.loc[unsold, "reason"] = df[unsold].apply(classify, axis=1)
         df.loc[unsold, "next_action"] = df.loc[unsold, "reason"].map(ACTIONS)
     df = df.sort_values("days_in_inventory", ascending=False).head(limit)
-    cols = ["vehicle_id", "make", "seller_country", "status", "condition_grade", "auction_rounds",
-            "days_in_inventory", "reserve_price_eur", "highest_bid_eur", "gap_eur", "reason", "next_action"]
+    cols = ["vehicle_id", "make", "seller_country", "status", "evaluator_id", "condition_grade",
+            "auction_rounds", "days_in_inventory", "reserve_price_eur", "highest_bid_eur", "gap_eur", "reason", "next_action"]
     if not include_sold:
         cols.remove("status")
     out = {
@@ -356,7 +422,10 @@ def get_vehicle(vehicle_id: str) -> dict:
     if row.empty:
         return {"error": f"Vehicle {vehicle_id} not found."}
     rec = row.iloc[0]
-    out = {k: (v.item() if hasattr(v, "item") else v) for k, v in rec.items()}
+    out = {k: (None if pd.isna(v) else v.item() if hasattr(v, "item") else v) for k, v in rec.items()}
+    if out.get("guarantee_price_eur") is not None:
+        out["guarantee_price_eur"] = int(out["guarantee_price_eur"])
+        out["guarantee_shortfall_eur"] = max(out["guarantee_price_eur"] - int(rec["highest_bid_eur"]), 0)
     if not rec["sold"]:
         reason = classify(rec)
         out["reason"] = reason
@@ -517,6 +586,17 @@ def records(df: pd.DataFrame, cols: list[str]) -> list[dict]:
     return [{c: fmt(r[c]) for c in cols} for _, r in df.iterrows()]
 
 
+def cost_per_inspection(done: pd.DataFrame, rate: float = INV["evaluator_cost_per_hour_eur"]) -> float:
+    """Average evaluator cost of one inspection: (inspection + one-way travel minutes) / 60 x hourly rate."""
+    return round(float(((done["inspection_minutes"] + done["travel_minutes"]) / 60 * rate).mean()), 2)
+
+
+def registrations_per_day(d: pd.DataFrame, as_of: pd.Timestamp = AS_OF) -> float:
+    """Orders registered per calendar day, from the first registration day up to and including "today"."""
+    days = (as_of.normalize() - d["registered_at"].min().normalize()).days + 1
+    return round(len(d) / max(days, 1), 1)
+
+
 def process_kpis(d: pd.DataFrame) -> dict:
     """Process KPIs for a set of orders: volume, open backlog, time to inspection, SLA compliance."""
     done = d[d["inspected_at"].notna()]
@@ -526,6 +606,7 @@ def process_kpis(d: pd.DataFrame) -> dict:
     o = open_orders(d)
     out = {
         "orders": int(len(d)),
+        "registrations_per_day": registrations_per_day(d),
         "inspected": int(len(done)),
         "open_not_scheduled": int((d["status"] == "registered").sum()),
         "open_scheduled": int((d["status"] == "scheduled").sum()),
@@ -548,6 +629,7 @@ def process_kpis(d: pd.DataFrame) -> dict:
             "p90_hours_to_inspection": round(float(tti.quantile(0.9)), 1),
             "sla_compliance": round(float((sla_clock <= INV["sla_hours_to_inspection"]).mean()), 3),
             "median_hours_to_listing": round(float(ttl.median()), 1) if len(ttl) else None,
+            "cost_per_inspection_eur": cost_per_inspection(done),
         })
     return out
 
@@ -557,11 +639,12 @@ def get_inventory_kpis(region: str | None = None, group_by: str | None = None) -
     """Process KPIs for the inventory process BEFORE the auction (registration -> scheduling ->
     inspection -> listing), optionally for one region and broken down by region, evaluator_id or make.
 
-    Returns orders, inspected, open orders (not scheduled / scheduled), open orders at risk and
+    Returns orders, registrations per day, inspected, open orders (not scheduled / scheduled), open orders at risk and
     past the SLA, orders after the inspection (in QA, in rework, ready to list, listed), first pass
     quality and rework rate, median and P90 hours from registration to inspection, SLA compliance
-    (share of inspections done within the SLA hours) and median hours to listing. The SLA and the demo date
-    ("today") come from config.toml; state them when answering.
+    (share of inspections done within the SLA hours), median hours to listing and average evaluator
+    cost per inspection in EUR. The SLA, the demo date ("today") and the evaluator hourly cost come from
+    config.toml and are assumptions; state them when answering.
     """
     allowed = {"region", "evaluator_id", "make"}
     if group_by and group_by not in allowed:
@@ -571,7 +654,8 @@ def get_inventory_kpis(region: str | None = None, group_by: str | None = None) -
         return {"error": err}
     df = filter_region(df, region)
     meta = {"as_of": fmt(AS_OF), "sla_hours_to_inspection": INV["sla_hours_to_inspection"],
-            "sla_counts_weekends": INV.get("sla_count_weekends", True)}
+            "sla_counts_weekends": INV.get("sla_count_weekends", True),
+            "evaluator_cost_per_hour_eur": INV["evaluator_cost_per_hour_eur"]}
     if group_by:
         groups = {str(k): process_kpis(g) for k, g in df.groupby(group_by)}
         key = lambda kv: kv[1].get("sla_compliance", 1.0)
@@ -682,6 +766,7 @@ def evaluator_kpis(df: pd.DataFrame, workday_hours: float = INV["workday_hours"]
     k["inspections_per_active_day"] = (k["inspections"] / k["active_days"]).round(2)
     k["travel_time_share"] = (g["travel_minutes"].sum() / work).round(3)
     k["utilization"] = (work / (k["active_days"] * workday_hours * 60)).round(3)
+    k["cost_per_inspection_eur"] = (work / k["inspections"] / 60 * INV["evaluator_cost_per_hour_eur"]).round(2)
     open_ = df[df["status"] == "scheduled"].groupby("evaluator_id").size()
     k["open_scheduled_orders"] = open_.reindex(k.index).fillna(0).astype(int)
     return k
@@ -691,7 +776,8 @@ def evaluator_kpis(df: pd.DataFrame, workday_hours: float = INV["workday_hours"]
 def get_evaluator_kpis(region: str | None = None) -> dict:
     """Workload and productivity per evaluator (the people who inspect vehicles on site):
     inspections, active days, inspections per active day, average inspection and travel minutes,
-    travel time share, utilization and open scheduled orders. Sorted by travel time share,
+    travel time share, utilization, cost per inspection in EUR (assumed hourly cost from config.toml)
+    and open scheduled orders. Sorted by travel time share,
     highest first. Also returns open orders without an evaluator per region.
     """
     df = load_orders()
@@ -702,9 +788,10 @@ def get_evaluator_kpis(region: str | None = None) -> dict:
     unassigned = df[df["status"] == "registered"].groupby("region").size()
     return {
         "workday_hours": INV["workday_hours"],
+        "evaluator_cost_per_hour_eur": INV["evaluator_cost_per_hour_eur"],
         "evaluators": {eid: {c: fmt(v) for c, v in row.items()} for eid, row in k.iterrows()},
         "open_orders_without_evaluator_by_region": {str(r): int(n) for r, n in unassigned.items()},
-        "note": "Utilization = (inspection + one-way travel minutes) / (active days x workday hours). Demo volumes are scaled down.",
+        "note": "Utilization = (inspection + one-way travel minutes) / (active days x workday hours). Cost per inspection = (inspection + one-way travel minutes) / 60 x assumed hourly cost. Demo volumes are scaled down.",
     }
 
 

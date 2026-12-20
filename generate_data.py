@@ -53,5 +53,12 @@ df = pd.DataFrame({
     "days_in_inventory": days_in_inventory.astype(int),
     "inspection_hours": inspection_hours,
 })
+# Guarantee price: for some vehicles (younger, grade 1-3) the pricing model promised the seller a
+# price before the auction. It is based on market value only, so it does not know that some makes
+# draw weaker demand. A separate random generator keeps every column above unchanged.
+g_rng = np.random.default_rng(7)
+has_guarantee = (age <= 8) & (condition <= 3) & (g_rng.random(N) < 0.5)
+guarantee = (market_value * g_rng.normal(0.96, 0.05, N)).round(-1)
+df["guarantee_price_eur"] = pd.array(np.where(has_guarantee, guarantee, np.nan), dtype="Int64")
 df.to_csv("data/auctions.csv", index=False)
-print(df.shape, "sales rate:", round(df.sold.mean(), 3))
+print(df.shape, "sales rate:", round(df.sold.mean(), 3), "with guarantee:", int(has_guarantee.sum()))
