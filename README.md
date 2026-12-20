@@ -145,8 +145,7 @@ How an inventory lead could start the day with the server. The demo "today" is S
 
 **1. *"How is the inventory process doing?"*** `get_inventory_kpis` returns 2,250 orders (about 21 registrations per day), SLA compliance of 86.4 %, a median of 23 hours to inspection (P90: 54 hours), first pass quality of 87.6 % and about EUR 70 evaluator cost per inspection (at an assumed EUR 45 per hour).
 
-<!-- SCREENSHOT 1: docs/inventory-1-overview.png
-     Question in Claude Desktop: "How is the inventory process doing?" -->
+![Claude Desktop: inventory KPIs with SLA compliance, open orders, rework, cost per inspection and what they mean](docs/inventory-1-overview.png)
 
 **2. *"Which orders are past the SLA or about to be, and why?"*** `find_sla_breaches` finds 75 orders at risk or late. The largest group (35) has an appointment booked later than the SLA allows. 12 are *visit logged, report missing*: the evaluator was already there, so the fix is to chase the upload, not to rebook. DE-West carries the most open orders per evaluator (16.5).
 
