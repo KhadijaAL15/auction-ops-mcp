@@ -150,20 +150,17 @@ How an inventory lead could start the day with the server. The demo "today" is S
 
 **2. *"Which orders are past the SLA or about to be, and why?"*** `find_sla_breaches` finds 75 orders at risk or late. The largest group (35) has an appointment booked later than the SLA allows. 12 are *visit logged, report missing*: the evaluator was already there, so the fix is to chase the upload, not to rebook. DE-West carries the most open orders per evaluator (16.5).
 
-<!-- SCREENSHOT 2: docs/inventory-2-sla.png
-     Question in Claude Desktop: "Which orders are past the SLA or about to be, and why?" -->
+![Claude Desktop: 75 orders at risk or past the SLA, grouped by reason with a next action each](docs/inventory-2-sla.png)
 
 **3. *"Which evaluator needs the most rework, and does it hurt the auction?"*** `find_quality_issues` shows EV-DE-South-2 at 26 % rework against 12 % overall. Vehicles with a report issue sell at 45 % in the auction, against 62 % without.
 
 **4. *"Does EV-DE-South-2 sell worse once you account for condition grade?"*** `compare_evaluator_sales` says their cars sold at 52.8 %, while their grade mix would predict 58.8 %: **−6.0 points, with a margin of ±8.3**, so within normal variation. The rework problem is real; a sales problem is not proven. `find_unsold_vehicles(evaluator_id="EV-DE-South-2", condition_grade=4, min_rounds=1)` lists the 12 unsold grade-4 cars to look at one by one.
 
-<!-- SCREENSHOT 3: docs/inventory-3-evaluator.png
-     Question in Claude Desktop: "Does EV-DE-South-2 sell worse once you account for condition grade?" -->
+![Claude Desktop: EV-DE-South-2 sells 6 points below expectation after adjusting for grade, inside the 8.3-point margin](docs/inventory-3-evaluator.png)
 
 **5. *"Where is the guarantee price higher than what buyers bid?"*** `get_guarantee_performance` by make: 595 vehicles had a guarantee, the bid reached it in 56.5 % of cases, and the shortfall adds up to EUR 219,910. Tesla stands out: 26 cars, bids on average 12 % below the guarantee, EUR 44,590 shortfall. A hint that the pricing model is too optimistic for that make.
 
-<!-- SCREENSHOT 4: docs/inventory-4-guarantee.png
-     Question in Claude Desktop: "Where is the guarantee price higher than what buyers bid? Break it down by make." -->
+![Claude Desktop: guarantee price vs. highest bid by make, Tesla with the largest shortfall](docs/inventory-4-guarantee.png)
 
 *Synthetic data, so the patterns are illustrative. The point is the workflow: rules flag the orders and reasons, the AI explains them and how sure it is, and a person decides.*
 
