@@ -39,6 +39,9 @@ sla_hours_to_inspection = 48
 at_risk_hours = 36
 # Working hours per evaluator per day, for utilization.
 workday_hours = 8
+# Assumed full cost of one evaluator hour (salary, car, fuel), for cost per inspection.
+# Cost per inspection = (inspection + one-way travel minutes) / 60 x this rate.
+evaluator_cost_per_hour_eur = 45
 # A booked appointment that passed more than this many hours ago without an inspection is
 # flagged (at least "at risk"), however young the order is.
 appointment_grace_hours = 2

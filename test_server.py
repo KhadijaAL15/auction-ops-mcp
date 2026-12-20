@@ -518,7 +518,7 @@ async def test_end_to_end():
                              "get_inventory_kpis", "get_backlog", "find_sla_breaches",
                              "get_evaluator_kpis", "suggest_evaluator", "get_vehicle_timeline",
                              "check_intake", "find_quality_issues", "get_listing_readiness",
-                             "compare_evaluator_sales"}
+                             "compare_evaluator_sales", "get_guarantee_performance"}
             for name, args in [("get_auction_kpis", {}),
                                ("get_auction_kpis", {"group_by": "make"}),
                                ("analyze_unsold_reasons", {}),
@@ -527,6 +527,7 @@ async def test_end_to_end():
                                ("find_unsold_vehicles", {"min_rounds": 1, "evaluator_id": "EV-DE-South-2", "condition_grade": 4}),
                                ("get_auction_kpis", {"min_rounds": 4}),
                                ("get_vehicle", {"vehicle_id": "V100007"}),
+                               ("get_guarantee_performance", {"group_by": "region"}),
                                ("estimate_remedy_potential", {}),
                                ("get_inventory_kpis", {"group_by": "region"}),
                                ("get_backlog", {"risk": "breached", "limit": 3}),
@@ -585,6 +586,55 @@ def test_unsold_by_evaluator_and_grade():
     assert "Unknown evaluator" in server.find_unsold_vehicles(evaluator_id="EV-XX-1")["error"]
     assert "condition_grade must be one of" in server.find_unsold_vehicles(condition_grade=9)["error"]
     json.dumps(r)
+
+
+def test_cost_and_registrations_per_day():
+    """Cost per inspection follows the hourly-cost assumption; registrations per day cover the whole window."""
+    o = server.load_orders()
+    done = o[o["inspected_at"].notna()]
+    rate = server.INV["evaluator_cost_per_hour_eur"]
+    k = server.get_inventory_kpis()
+    expected = ((done["inspection_minutes"] + done["travel_minutes"]) / 60 * rate).mean()
+    assert abs(k["cost_per_inspection_eur"] - expected) < 0.01
+    assert k["evaluator_cost_per_hour_eur"] == rate
+    days = (server.AS_OF.normalize() - o["registered_at"].min().normalize()).days + 1
+    assert k["registrations_per_day"] == round(len(o) / days, 1)
+    by_region = server.get_inventory_kpis(group_by="region")["by_region"]
+    assert all(v["cost_per_inspection_eur"] > 0 and v["registrations_per_day"] > 0 for v in by_region.values())
+    # doubling the hourly cost doubles the cost per inspection
+    assert abs(server.cost_per_inspection(done, rate * 2) - 2 * server.cost_per_inspection(done, rate)) < 0.02
+    ev = server.get_evaluator_kpis()["evaluators"]
+    assert all(v["cost_per_inspection_eur"] > 0 for v in ev.values())
+
+
+def test_guarantee_performance():
+    """Guarantee price vs. highest bid: counts, shortfall sums, groups add up, vehicles without one stay clean."""
+    df = pd.read_csv("data/auctions.csv")
+    g = df.dropna(subset=["guarantee_price_eur"])
+    assert 0 < len(g) < len(df)
+    # guarantees only for vehicles up to 8 years and grade 1-3
+    assert g["age_years"].max() <= 8 and g["condition_grade"].max() <= 3
+    short = (g["guarantee_price_eur"] - g["highest_bid_eur"]).clip(lower=0)
+    r = server.get_guarantee_performance()
+    assert r["vehicles_with_guarantee"] == len(g) and r["vehicles"] == len(df)
+    assert r["total_shortfall_eur"] == int(short.sum())
+    assert r["share_bid_reached_guarantee"] == round(float((g["highest_bid_eur"] >= g["guarantee_price_eur"]).mean()), 3)
+    tops = [v["shortfall_eur"] for v in r["largest_shortfalls"]]
+    assert len(tops) == 5 and tops == sorted(tops, reverse=True) and tops[0] == int(short.max())
+    for col in ("make", "condition_grade", "evaluator_id", "region"):
+        by = r_by = server.get_guarantee_performance(group_by=col)["by_" + col]
+        assert sum(v["vehicles_with_guarantee"] for v in by.values()) == len(g)
+        assert sum(v["total_shortfall_eur"] for v in r_by.values()) == int(short.sum())
+    t = server.get_guarantee_performance(make="tesla")
+    assert t["vehicles_with_guarantee"] == int((g["make"] == "Tesla").sum())
+    assert "group_by must be" in server.get_guarantee_performance(group_by="colour")["error"]
+    assert "Unknown make" in server.get_guarantee_performance(make="Ferrari")["error"]
+    # get_vehicle: plain JSON with and without a guarantee
+    with_g = server.get_vehicle(g.iloc[0]["vehicle_id"])
+    assert isinstance(with_g["guarantee_price_eur"], int) and with_g["guarantee_shortfall_eur"] >= 0
+    without = server.get_vehicle(df[df["guarantee_price_eur"].isna()].iloc[0]["vehicle_id"])
+    assert without["guarantee_price_eur"] is None and "guarantee_shortfall_eur" not in without
+    json.dumps(with_g, allow_nan=False); json.dumps(without, allow_nan=False); json.dumps(r, allow_nan=False)
 
 
 if __name__ == "__main__":
