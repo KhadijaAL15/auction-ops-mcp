@@ -224,10 +224,16 @@ def compare_evaluator_sales(make: str | None = None, country: str | None = None,
 @mcp.tool()
 def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, make: str | None = None,
                          country: str | None = None, fuel: str | None = None,
-                         include_sold: bool = False, limit: int = 15) -> dict:
+                         include_sold: bool = False, limit: int = 15,
+                         evaluator_id: str | None = None, condition_grade: int | None = None) -> dict:
     """Vehicles that went through at least `min_rounds` (and at most `max_rounds`) auction
     rounds, sorted by days in inventory (longest first). Rounds filters are inclusive:
     "more than 3 rounds" = min_rounds=4.
+
+    Each vehicle shows the evaluator who inspected it (evaluator_id, from the inspection
+    orders). Filter by evaluator_id and/or condition_grade (1 = very good ... 5 = poor), e.g.
+    "unsold grade-4 cars inspected by EV-DE-South-2" = evaluator_id="EV-DE-South-2",
+    condition_grade=4, min_rounds=1.
 
     By default only unsold vehicles; set include_sold=True to list sold ones too.
     Each unsold vehicle comes with the gap between highest bid and reserve, a likely
@@ -242,7 +248,14 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
     df = load()
     if err := check_filters(df, make, country, fuel, min_rounds, max_rounds):
         return {"error": err}
+    df = with_inspection(df)
+    if err := check_auction_extras(df, evaluator_id, condition_grade):
+        return {"error": err}
     df = filter_df(df, make, country, fuel, min_rounds, max_rounds)
+    if evaluator_id and evaluator_id.strip():
+        df = df[df["evaluator_id"].str.lower() == evaluator_id.strip().lower()]
+    if condition_grade is not None:
+        df = df[df["condition_grade"] == condition_grade]
     if not include_sold:
         df = df[~df["sold"]]
     df = df.copy()
@@ -256,8 +269,8 @@ def find_unsold_vehicles(min_rounds: int = 2, max_rounds: int | None = None, mak
         df.loc[unsold, "reason"] = df[unsold].apply(classify, axis=1)
         df.loc[unsold, "next_action"] = df.loc[unsold, "reason"].map(ACTIONS)
     df = df.sort_values("days_in_inventory", ascending=False).head(limit)
-    cols = ["vehicle_id", "make", "seller_country", "status", "condition_grade", "auction_rounds",
-            "days_in_inventory", "reserve_price_eur", "highest_bid_eur", "gap_eur", "reason", "next_action"]
+    cols = ["vehicle_id", "make", "seller_country", "status", "evaluator_id", "condition_grade",
+            "auction_rounds", "days_in_inventory", "reserve_price_eur", "highest_bid_eur", "gap_eur", "reason", "next_action"]
     if not include_sold:
         cols.remove("status")
     out = {

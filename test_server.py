@@ -524,6 +524,7 @@ async def test_end_to_end():
                                ("analyze_unsold_reasons", {}),
                                ("find_unsold_vehicles", {"min_rounds": 3, "limit": 3}),
                                ("find_unsold_vehicles", {"min_rounds": 3, "include_sold": True, "limit": 3}),
+                               ("find_unsold_vehicles", {"min_rounds": 1, "evaluator_id": "EV-DE-South-2", "condition_grade": 4}),
                                ("get_auction_kpis", {"min_rounds": 4}),
                                ("get_vehicle", {"vehicle_id": "V100007"}),
                                ("estimate_remedy_potential", {}),
@@ -561,6 +562,29 @@ async def test_end_to_end():
             res = await s.read_resource("auction://data-dictionary")
             assert "Data dictionary" in res.contents[0].text
             print("\nRESOURCE ok:", res.contents[0].text[:60])
+
+
+def test_unsold_by_evaluator_and_grade():
+    """find_unsold_vehicles shows the inspecting evaluator and filters by evaluator + grade,
+    agreeing with get_auction_kpis on the same filters."""
+    r = server.find_unsold_vehicles(min_rounds=1, limit=5)
+    assert all(v["evaluator_id"] for v in r["vehicles"])
+    eid = "EV-DE-South-2"
+    k = server.get_auction_kpis(evaluator_id=eid)
+    r = server.find_unsold_vehicles(min_rounds=1, evaluator_id=eid, limit=10_000)
+    assert r["total_matching"] == k["unsold"] == r["shown"]
+    assert all(v["evaluator_id"] == eid for v in r["vehicles"])
+    for grade in range(1, 6):
+        k = server.get_auction_kpis(evaluator_id=eid, condition_grade=grade)
+        r = server.find_unsold_vehicles(min_rounds=1, evaluator_id=" ev-de-south-2 ", condition_grade=grade)
+        expected = k.get("unsold", 0)
+        assert r["total_matching"] == expected, (grade, r, k)
+        assert all(v["condition_grade"] == grade for v in r["vehicles"])
+    r = server.find_unsold_vehicles(min_rounds=1, evaluator_id=eid, include_sold=True, limit=10_000)
+    assert r["total_matching"] == server.get_auction_kpis(evaluator_id=eid)["vehicles"]
+    assert "Unknown evaluator" in server.find_unsold_vehicles(evaluator_id="EV-XX-1")["error"]
+    assert "condition_grade must be one of" in server.find_unsold_vehicles(condition_grade=9)["error"]
+    json.dumps(r)
 
 
 if __name__ == "__main__":
